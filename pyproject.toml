@@ -21,6 +21,10 @@ classifiers = [
     "Topic :: Software Development :: Quality Assurance",
 ]
 
+[project.urls]
+Homepage = "https://github.com/igor-batrakov/revolver"
+Issues = "https://github.com/igor-batrakov/revolver/issues"
+
 [project.scripts]
 revo = "revolver.cli:main"
 

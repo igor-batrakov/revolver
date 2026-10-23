@@ -11,12 +11,14 @@ macOS and Linux, Python 3.9 or newer, standard library only. Windows is not supp
 ## Install
 
 ```
-pipx install revolver-review      # or: uv tool install revolver-review
+pipx install git+https://github.com/igor-batrakov/revolver   # or: uv tool install git+https://…
 revo init                         # preview a chain from the CLIs found in PATH
 revo init --yes                   # write it to ~/.config/revolver/chain.json
 revo hook install --yes           # only if the chain has Gemini (agy): its read-only hook
 revo doctor                       # is everything ready
 ```
+
+The package is `revolver-review`; it is not on PyPI yet.
 
 You need at least one reviewer CLI: `codex` (OpenAI Codex), `claude` (Claude Code) or `agy` (Google Antigravity).
 revo calls them as they are, with your own accounts.
