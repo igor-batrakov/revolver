@@ -1,0 +1,377 @@
+#!/usr/bin/env python3
+"""The GUI contract (docs/json.md): version/ls/status/engines --json and revo apply.
+Temporary HOME and XDG paths; revo runs from "/", as a GUI calls it. No network or engine CLIs needed."""
+import fcntl
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+REVO = os.path.join(ROOT, "revo")
+W = tempfile.mkdtemp(prefix="revo-json.")
+ENV = {k: v for k, v in os.environ.items() if not k.startswith(("CODEX_", "AGY_", "REVO_"))}
+ENV.update(HOME=os.path.join(W, "home"), XDG_CONFIG_HOME=os.path.join(W, "cfg"), XDG_STATE_HOME=os.path.join(W, "st"),
+           REVO_LANG="ru")   # text checks are in Russian whatever the locale; en is scenario 17
+os.makedirs(ENV["HOME"])
+CFG = os.path.join(ENV["XDG_CONFIG_HOME"], "revolver", "chain.json")
+ST = os.path.join(ENV["XDG_STATE_HOME"], "revolver", "limits.json")
+FIELDS = {"id", "engine", "model", "effort", "on", "takes_over"}
+PASS = FAIL = 0
+
+
+class Lax(dict):
+    """A missing key gives an empty Lax, not KeyError: a check without its field FAILs instead of aborting the test."""
+    def __missing__(self, key):
+        return Lax()
+
+
+def revo(*args, stdin=None, env=None, cwd="/"):
+    p = subprocess.run([REVO, *args], input=stdin, capture_output=True, text=True, cwd=cwd, env=env or ENV)
+    try:
+        out = json.loads(p.stdout, object_hook=Lax)
+    except ValueError:
+        out = Lax()
+    return p.returncode, out, p.stderr
+
+
+def ok(name, cond, info=""):
+    global PASS, FAIL
+    if cond:
+        PASS += 1
+        print(f"ok   {name}")
+    else:
+        FAIL += 1
+        print(f"FAIL {name}\n     | {str(info)[-600:]}")
+
+
+def raw_cfg():
+    try:
+        with open(CFG, "rb") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+GEN = 0
+
+
+def reset_files():
+    """A clean state means new XDG directories: the test deletes nothing."""
+    global CFG, ST, GEN
+    GEN += 1
+    ENV.update(XDG_CONFIG_HOME=os.path.join(W, f"cfg{GEN}"), XDG_STATE_HOME=os.path.join(W, f"st{GEN}"))
+    CFG = os.path.join(ENV["XDG_CONFIG_HOME"], "revolver", "chain.json")
+    ST = os.path.join(ENV["XDG_STATE_HOME"], "revolver", "limits.json")
+
+
+def apply(ops, *flags):
+    return revo("apply", *flags, stdin=json.dumps(ops))
+
+
+def rev():
+    return revo("ls", "--json")[1]["config_rev"]
+
+
+# 1. version
+rc, d, _ = revo("version", "--json")
+ok("1 version --json: schema 1", rc == 0 and d["schema"] == 1 and d["ok"] is True and d["schemas"] == [1]
+   and d["version"], d)
+
+# 2. default ls: blocks in the apply format, state separately, where the config comes from
+reset_files()
+rc, d, _ = revo("ls", "--json")
+ok("2 ls: defaults, config_rev defaults", rc == 0 and d["source"] == "defaults" and d["config_rev"] == "defaults"
+   and d["config_path"] == CFG and d["state_path"] == ST and d["env"] == [] and d["repo_path"] is None, d)
+ok("2 ls: neutral defaults, exactly the apply block fields, model default",
+   [b["id"] for b in d["chain"]] == ["codex", "claude", "agy"] and all(set(b) == FIELDS for b in d["chain"])
+   and all(b["model"] == "default" for b in d["chain"]), d["chain"])
+ok("2 ls: state by id, no limits, account null",
+   set(d["state"]) == {"codex", "claude", "agy"}
+   and all(s == {"limit_until": None, "active": False, "limit_source": None, "account": None}
+           for s in d["state"].values()), d["state"])
+
+# 3. a limit written by revo and the legacy limit file
+os.makedirs(os.path.dirname(ST), exist_ok=True)
+T = int(time.time()) + 600
+with open(ST, "w") as f:
+    json.dump({"agy": {"until": T, "reason": "gemini-3.8-flash-high: сброс 1:00 PM", "seen_at": 0, "id": "x"}}, f)
+rc, d, _ = revo("ls", "--json")
+ok("3 ls: agy limit active, source revo", d["state"]["agy"] == {"limit_until": T, "active": True,
+                                                                    "limit_source": "revo", "account": None}
+   and d["state"]["codex"]["active"] is False, d["state"])
+os.makedirs(os.path.join(ENV["HOME"], ".claude", "state"))
+with open(os.path.join(ENV["HOME"], ".claude", "state", "codex-limit-until"), "w") as f:
+    f.write(str(T + 60))
+rc, d, _ = revo("ls", "--json")
+ok("3 ls: without the legacy_codex_limit_file key the legacy file is not read",
+   d["state"]["codex"] == {"limit_until": None, "active": False, "limit_source": None, "account": None}, d["state"])
+os.makedirs(os.path.dirname(CFG))
+with open(CFG, "w") as f:
+    json.dump({"legacy_codex_limit_file": "~/.claude/state/codex-limit-until"}, f)
+rc, d, _ = revo("ls", "--json")
+ok("3 ls: the legacy file is source legacy for the codex block",
+   d["state"]["codex"]["limit_source"] == "legacy" and d["state"]["codex"]["limit_until"] == T + 60, d["state"])
+rc, d, _ = revo("status", "--json")
+ok("3 status --json: limits per engine with their source",
+   rc == 0 and d["limits"]["agy"]["source"] == "revo" and d["limits"]["codex"]["source"] == "legacy"
+   and d["state_path"] == ST and "id" not in d["limits"]["agy"], d)
+open(os.path.join(ENV["HOME"], ".claude", "state", "codex-limit-until"), "w").close()   # empty: no limit
+reset_files()
+
+# 4. environment variables change the effective chain but not chain (which apply edits)
+rc, d, _ = revo("ls", "--json", env=dict(ENV, CODEX_MODEL="gpt-x", CODEX_FALLBACK_MODEL="gpt-fb"))
+ok("4 ls: source env, the variable list, effective apart from chain",
+   d["source"] == "env" and d["env"] == ["CODEX_MODEL", "CODEX_FALLBACK_MODEL"]
+   and d["chain"][0]["model"] == "default" and d["effective"][0]["model"] == "gpt-x"
+   and d["effective"][1]["id"] == "codex-fallback" and "codex-fallback" in d["effective_state"]
+   and "codex-fallback" not in d["state"], d)
+
+# 5. apply --check: the diff and the resulting chain, nothing written
+ops = {"schema": 1, "base": "defaults", "order": ["agy", "codex", "claude"],
+       "set": {"agy": {"on": False}, "codex": {"effort": "xhigh"}}}
+rc, d, _ = apply(ops, "--check")
+ok("5 --check: ok, the edited chain, no file created",
+   rc == 0 and d["check"] is True and d["config_rev"] == "defaults" and raw_cfg() is None
+   and [b["id"] for b in d["chain"]] == ["agy", "codex", "claude"]
+   and d["chain"][0]["on"] is False and d["chain"][1]["effort"] == "xhigh", d)
+ok("5 --check: diff of order and fields",
+   d["diff"]["order"] == {"old": ["codex", "claude", "agy"], "new": ["agy", "codex", "claude"]}
+   and sorted((c["id"], c["field"], c["old"], c["new"]) for c in d["diff"]["changes"])
+   == [("agy", "on", True, False), ("codex", "effort", "high", "xhigh")], d["diff"])
+
+# 6. apply: written, config_rev = sha256 of the file, ls sees the same
+rc, d, _ = apply(ops)
+raw = raw_cfg()
+ok("6 apply: written, config_rev is the file's sha256", rc == 0 and d["check"] is False and raw is not None
+   and d["config_rev"] == hashlib.sha256(raw).hexdigest() == rev(), d)
+ok("6 apply: no temporary files left",
+   sorted(os.listdir(os.path.dirname(CFG))) == [".chain.lock", "chain.json"], os.listdir(os.path.dirname(CFG)))
+rc, d, _ = apply({"schema": 1, "base": rev()})
+ok("6 apply without operations: the file is not rewritten", rc == 0 and raw_cfg() == raw
+   and d["diff"] == {"order": None, "changes": [], "settings": []}, d)
+
+# 7. a stale base: exit 4, the file unchanged, JSON in stdout
+rc, d, err = apply({"schema": 1, "base": "defaults", "set": {"codex": {"effort": "low"}}})
+ok("7 stale base: exit 4, config_changed", rc == 4 and d["ok"] is False
+   and d["error"]["code"] == "config_changed" and raw_cfg() == raw and "изменился" in err, (rc, d))
+rc, d, _ = apply({"schema": 1, "base": "defaults"}, "--check")
+ok("7 --check compares base too", rc == 4 and d["error"]["code"] == "config_changed", d)
+
+# 8. another process holds the lock: exit 5 within about 3 s
+lock = open(os.path.join(os.path.dirname(CFG), ".chain.lock"), "a")
+fcntl.flock(lock, fcntl.LOCK_EX)
+t0 = time.monotonic()
+rc, d, _ = apply({"schema": 1, "base": rev(), "set": {"codex": {"effort": "low"}}})
+dt = time.monotonic() - t0
+fcntl.flock(lock, fcntl.LOCK_UN)
+lock.close()
+ok("8 busy: exit 5, busy, the file unchanged", rc == 5 and d["error"]["code"] == "busy" and raw_cfg() == raw, (rc, d))
+ok("8 busy: answer within 3–5 s (GUI timeout 8 s)", 2.9 <= dt <= 5, dt)
+rc, d, _ = apply({"schema": 1, "base": rev(), "set": {"codex": {"effort": "low"}}}, "--check")
+ok("8 --check does not wait for the lock", rc == 0, d)
+
+# 9. validation errors: exit 2, a machine code, the file untouched
+base = rev()
+CASES = [
+    ("effort not allowed for the engine", {"set": {"agy": {"effort": "max"}}}, ("invalid_effort", "agy", "effort", "max")),
+    ("model with special characters", {"set": {"codex": {"model": 'm" sandbox_mode="danger'}}},
+     ("invalid_model", "codex", "model", 'm" sandbox_mode="danger')),
+    ("takes_over", {"set": {"claude": {"takes_over": "always"}}},
+     ("invalid_takes_over", "claude", "takes_over", "always")),
+    ("on as a string", {"set": {"codex": {"on": "false"}}}, ("invalid_value", "codex", "on", "false")),
+    ("model not a string", {"set": {"codex": {"model": 5}}}, ("invalid_value", "codex", "model", 5)),
+    ("empty model", {"set": {"codex": {"model": ""}}}, ("invalid_value", "codex", "model", "")),
+    ("non-editable field engine", {"set": {"codex": {"engine": "claude"}}}, ("field_not_editable", "codex", "engine", None)),
+    ("non-editable field id", {"set": {"codex": {"id": "x"}}}, ("field_not_editable", "codex", "id", None)),
+    ("new field", {"set": {"codex": {"account": "/x"}}}, ("field_not_editable", "codex", "account", None)),
+    ("no such block", {"set": {"nope": {"on": True}}}, ("unknown_block", "nope", None, None)),
+    ("order missing a block", {"order": ["agy", "codex"]}, ("order_mismatch", None, "order", None)),
+    ("order with an extra id", {"order": ["agy", "codex", "claude", "x"]}, ("order_mismatch", None, "order", None)),
+    ("order with a repeat", {"order": ["agy", "codex", "codex"]}, ("order_mismatch", None, "order", None)),
+    ("unknown operation", {"add": [{"id": "x"}]}, ("unknown_field", None, "add", None)),
+]
+for name, extra, (code, block, field, value) in CASES:
+    rc, d, _ = apply({"schema": 1, "base": base, **extra})
+    e = (d or {}).get("error") or {}
+    ok(f"9 {name} — {code}", rc == 2 and d["ok"] is False and e.get("code") == code and e.get("block") == block
+       and e.get("field") == field and (value is None or e.get("value") == value) and e.get("message")
+       and raw_cfg() == raw, (rc, d))
+for name, stdin, code in [("not JSON", "{", "invalid_json"), ("not an object", "[]", "invalid_json"),
+                          ("no schema", json.dumps({"base": base}), "unsupported_schema"),
+                          ("schema 2", json.dumps({"schema": 2, "base": base}), "unsupported_schema"),
+                          ("no base", json.dumps({"schema": 1}), "missing_field")]:
+    rc, d, _ = revo("apply", stdin=stdin)
+    ok(f"9 {name} — {code}", rc == 2 and d["error"]["code"] == code and raw_cfg() == raw, (rc, d))
+rc, d, _ = revo("apply", "--force", stdin="{}")
+ok("9 unknown apply flag: usage, JSON", rc == 2 and d["error"]["code"] == "usage", (rc, d))
+
+# 10. fields outside the operations do not change; top-level keys of the file stay
+with open(CFG, "w") as f:
+    json.dump({"limit_max_wait_min": 7}, f)
+rc, d, _ = apply({"schema": 1, "base": rev(), "set": {"agy": {"on": False}}})
+with open(CFG) as f:
+    saved = json.load(f)
+ok("10 limit_max_wait_min intact, only agy's on edited",
+   rc == 0 and saved["limit_max_wait_min"] == 7
+   and [c["field"] for c in d["diff"]["changes"]] == ["on"] and saved["chain"][2]["on"] is False, (d, saved))
+
+# 11. terminal on/off/up go the same way (validation and writing), the edit shows in ls
+rc, _, _ = revo("off", "1")
+rc2, _, _ = revo("up", "3")
+d = revo("ls", "--json")[1]
+ok("11 off 1, up 3 go through apply", rc == 0 and rc2 == 0 and d["chain"][0]["on"] is False
+   and [b["id"] for b in d["chain"]] == ["codex", "agy", "claude"], d["chain"])
+before = raw_cfg()
+for args in (("set", "2", "effort=low"), ("off", "1"), ("hook", "install", "--yes"), ("trust",), ("reset",)):
+    rc, d, err = revo(*args, "--json")
+    ok(f"11 {args[0]} --json: usage before running, the config unchanged", rc == 2 and d["error"]["code"] == "usage"
+       and raw_cfg() == before, (rc, d, err))
+
+# 12. a broken chain.json: ls --json gives a JSON error, not a traceback
+with open(CFG, "w") as f:
+    f.write('{"chain": [{"id": "x", "engine": "nope", "model": "m", "effort": "high"}]}')
+rc, d, err = revo("ls", "--json")
+ok("12 ls on a bad config: unknown_engine", rc == 2 and d["error"]["code"] == "unknown_engine"
+   and d["error"]["block"] == "x" and "Traceback" not in err, (rc, d, err))
+with open(CFG, "w") as f:
+    f.write("{")
+rc, d, err = revo("ls", "--json")
+ok("12 broken config JSON: invalid_json", rc == 2 and d["error"]["code"] == "invalid_json", (rc, d, err))
+reset_files()
+
+# 13. engines: a catalogue for drop-downs; CLIs are looked up as files, relative PATH entries are skipped
+stub = os.path.join(W, "stub")
+os.makedirs(stub)
+for name, where in (("codex", stub), ("agy", W)):
+    p = os.path.join(where, name)
+    with open(p, "w") as f:
+        f.write("#!/bin/sh\necho ran >> " + os.path.join(W, "ran.txt") + "\n")
+    os.chmod(p, 0o755)
+rc, d, _ = revo("engines", "--json", env=dict(ENV, PATH=f".::{stub}:/usr/bin:/bin"), cwd=W)
+eng = {e["name"]: e for e in (d or {}).get("engines", [])}
+ok("13 engines: three engines, effort per engine, takes_over",
+   rc == 0 and list(eng) == ["codex", "agy", "claude"] and eng["agy"]["efforts"] == ["low", "medium", "high"]
+   and "max" in eng["codex"]["efforts"] and d["takes_over"] == ["-", "limit", "any_fail"]
+   and eng["codex"]["models"] and eng["claude"]["custom_model"] is True, d)
+ok("13 engines: codex found in PATH", eng["codex"]["installed"] is True and eng["codex"]["path"] ==
+   os.path.join(stub, "codex"), eng["codex"])
+ok("13 engines: agy in the current directory (\".\" and an empty PATH entry) not found",
+   eng["agy"]["path"] is None or os.path.isabs(eng["agy"]["path"])
+   and not os.path.realpath(eng["agy"]["path"]).startswith(os.path.realpath(W)), eng["agy"])
+ok("13 engines: no CLI was run", not os.path.exists(os.path.join(W, "ran.txt")))
+
+# 14. a review with --json outside a git repository: a JSON error
+rc, d, _ = revo("--json", cwd=W)
+ok("14 review --json outside git: not_git, exit 2", rc == 2 and d["error"]["code"] == "not_git", (rc, d))
+
+# 15. one id for different engines in the global chain and in .revolver.json: each has its own limit
+repo = os.path.join(W, "repo")
+os.makedirs(repo)
+subprocess.run(["git", "init", "-q", repo], check=True)
+with open(os.path.join(repo, ".revolver.json"), "w") as f:
+    json.dump({"chain": [{"id": "codex", "engine": "claude", "model": "claude-a", "effort": "low", "takes_over": "-"}]}, f)
+os.makedirs(os.path.dirname(ST), exist_ok=True)
+with open(ST, "w") as f:
+    json.dump({"codex": {"until": T, "reason": "r", "seen_at": 0, "id": "x"}}, f)
+rc, d, _ = revo("ls", "--json", cwd=repo)
+ok("15 untrusted .revolver.json: repo_ignored, effective = chain",
+   rc == 0 and d["source"] == "defaults" and d["repo_path"] is None and d["effective"] == d["chain"]
+   and d["repo_ignored"] == os.path.join(os.path.realpath(repo), ".revolver.json"), d)
+revo("trust", cwd=repo)
+rc, d, _ = revo("ls", "--json", cwd=repo)
+ok("15 sol: in chain a limited codex, in effective claude without a limit",
+   rc == 0 and d["source"] == "repo" and d["repo_path"] == os.path.join(os.path.realpath(repo), ".revolver.json")
+   and d["state"]["codex"]["active"] is True and d["effective"][0]["engine"] == "claude"
+   and d["effective_state"] == {"codex": {"limit_until": None, "active": False, "limit_source": None, "account": None}},
+   d)
+reset_files()
+
+# 15a. every successful --json has schema and ok
+for args in (("version",), ("ls",), ("status",), ("engines",), ("dry",)):
+    rc, d, _ = revo(*args, "--json", cwd=repo)
+    ok(f"15a {args[0]} --json: schema 1 and ok", rc == 0 and d.get("schema") == 1 and d.get("ok") is True, (rc, d))
+
+# 15b. review_rounds, review runs per commit: default 2, apply settings, revo rounds
+reset_files()
+rc, d, _ = revo("ls", "--json")
+ok("15b ls: settings review_rounds 2, lang null (from the environment)",
+   rc == 0 and d["settings"] == {"review_rounds": 2, "lang": None}
+   and d["effective_settings"] == {"review_rounds": 2, "lang": None}, d)
+rc, d, _ = apply({"schema": 1, "base": rev(), "settings": {"review_rounds": 3}})
+ok("15b apply settings: written, diff.settings", rc == 0 and json.load(open(CFG))["review_rounds"] == 3
+   and d["diff"]["settings"] == [{"field": "review_rounds", "old": 2, "new": 3}] and d["diff"]["changes"] == [], d)
+before = raw_cfg()
+for bad in (0, 21, "3", True, None):
+    rc, d, _ = apply({"schema": 1, "base": rev(), "settings": {"review_rounds": bad}})
+    ok(f"15b review_rounds={bad!r} — invalid_value", rc == 2 and d["error"]["code"] == "invalid_value"
+       and d["error"]["field"] == "review_rounds" and raw_cfg() == before, d)
+rc, d, _ = apply({"schema": 1, "base": rev(), "settings": {"lang": "ru"}})
+ok("15b lang ru written", rc == 0 and json.load(open(CFG))["lang"] == "ru", d)
+rc, d, _ = apply({"schema": 1, "base": rev(), "settings": {"lang": "de"}})
+ok("15b lang de — invalid_value", rc == 2 and d["error"]["field"] == "lang", d)
+rc, d, _ = apply({"schema": 1, "base": rev(), "settings": {"lang": None}})
+ok("15b lang null: key removed, diff ru -> null (system default)", rc == 0 and "lang" not in json.load(open(CFG))
+   and d["diff"]["settings"] == [{"field": "lang", "old": "ru", "new": None}]
+   and revo("ls", "--json")[1]["settings"]["lang"] is None, d)
+rc, d, _ = apply({"schema": 1, "base": rev(), "settings": {"lang": None}})
+ok("15b lang null again: nothing changes", rc == 0 and d["diff"]["settings"] == [], d)
+rc, d, _ = apply({"schema": 1, "base": rev(), "settings": {"limit_max_wait_min": 5}})
+ok("15b apply does not edit other settings", rc == 2 and d["error"]["code"] == "field_not_editable", d)
+p = subprocess.run([REVO, "rounds", "4"], capture_output=True, text=True, cwd="/", env=ENV)
+p2 = subprocess.run([REVO, "rounds"], capture_output=True, text=True, cwd="/", env=ENV)
+p3 = subprocess.run([REVO, "rounds", "x"], capture_output=True, text=True, cwd="/", env=ENV)
+ok("15b revo rounds 4 / revo rounds / a bad value", p.returncode == 0 and p2.stdout.strip() == "4"
+   and p3.returncode == 2 and json.load(open(CFG))["review_rounds"] == 4, (p.stderr, p2.stdout, p3.stderr))
+reset_files()
+
+# 15c. model default: no model flag is passed to the CLI
+rc, d, _ = revo("dry", "--json", cwd=repo)
+argv = {s["engine"]: s["argv"] for s in d["steps"]}
+ok("15c default: no -c model / --model, effort is passed",
+   rc == 0 and set(argv) == {"codex", "claude", "agy"}
+   and not any(a.startswith("model=") for a in argv["codex"]) and 'model_reasoning_effort="high"' in argv["codex"]
+   and "--model" not in argv["claude"] and "--effort" in argv["claude"] and "--model" not in argv["agy"], argv)
+rc, d, _ = revo("engines", "--json")
+ok("15c engines: default first in models", all(e["models"][0] == "default" for e in d["engines"]), d)
+
+# 16. chain, config_rev and effective come from one read of chain.json: an edit by another session between reads
+# does not mix old and new. In process: config.load(), then the file changes, then ls_json.
+sys.path.insert(0, ROOT)
+os.environ.update(XDG_CONFIG_HOME=ENV["XDG_CONFIG_HOME"], XDG_STATE_HOME=ENV["XDG_STATE_HOME"], HOME=ENV["HOME"])
+from revolver import cli, config  # noqa: E402
+os.chdir("/")
+loaded = config.load()
+apply({"schema": 1, "base": "defaults", "set": {"codex": {"model": "gpt-new"}}})
+d = cli.ls_json(loaded)
+ok("16 ls_json is one snapshot: chain, config_rev and effective all old",
+   d["config_rev"] == "defaults" and d["chain"][0]["model"] == "default"
+   and d["effective"][0]["model"] == "default" and rev() != "defaults", d)
+reset_files()
+
+# 17. message language (REVO_LANG): the same codes; extra arguments give usage; a crash in JSON mode gives internal
+reset_files()
+rc, d, _ = revo("apply", stdin=json.dumps({"schema": 1, "base": "defaults", "set": {"agy": {"effort": "max"}}}),
+                env=dict(ENV, REVO_LANG="en"))
+ok("17 REVO_LANG=en: message in English, the same code", rc == 2 and d["error"]["code"] == "invalid_effort"
+   and "allowed" in d["error"]["message"] and "допустимо" not in d["error"]["message"], d)
+for args in (("ls", "--bogus"), ("status", "x"), ("engines", "x"), ("version", "x"), ("doctor", "x")):
+    rc, d, _ = revo(*args, "--json")
+    ok(f"17 {args[0]} with an extra argument: usage", rc == 2 and d["error"]["code"] == "usage", (rc, d))
+import contextlib  # noqa: E402
+import io  # noqa: E402
+orig_ls, buf, errbuf = cli.cmd_ls, io.StringIO(), io.StringIO()
+cli.cmd_ls = lambda as_json: 1 / 0
+with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(errbuf):
+    rc = cli.main(["ls", "--json"])
+cli.cmd_ls = orig_ls
+d = json.loads(buf.getvalue() or "{}")
+ok("17 an exception in JSON mode: code internal, traceback in stderr", rc == 2 and d.get("ok") is False
+   and d["error"]["code"] == "internal" and "ZeroDivisionError" in d["error"]["message"]
+   and "Traceback" in errbuf.getvalue(), (rc, d))
+
+print(f"total: {PASS} ok, {FAIL} fail (test directory: {W})")
+sys.exit(1 if FAIL else 0)

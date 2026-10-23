@@ -1,0 +1,5 @@
+#!/bin/bash
+# agy-review — Gemini review through agy in the compatibility mode of an older script (REVO_AS=agy-review):
+# arguments [<commit> | <base>..<branch>], AGY_MODEL / AGY_FALLBACK_MODEL / AGY_TIMEOUT, exit code 3 when neither
+# model answered. Output and model prompts are in Russian in this mode. revo comes from REVO_BIN or PATH.
+REVO_AS=agy-review exec "${REVO_BIN:-revo}" "$@"

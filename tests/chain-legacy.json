@@ -1,0 +1,42 @@
+{
+  "version": 1,
+  "chain": [
+    {
+      "id": "sol",
+      "engine": "codex",
+      "model": "gpt-6.1-sol",
+      "effort": "max",
+      "on": true,
+      "takes_over": "-"
+    },
+    {
+      "id": "astra",
+      "engine": "codex",
+      "model": "gpt-6-astra",
+      "effort": "high",
+      "on": false,
+      "takes_over": "any_fail"
+    },
+    {
+      "id": "gemini",
+      "engine": "agy",
+      "model": "gemini-3.8-flash",
+      "effort": "high",
+      "on": true,
+      "takes_over": "limit"
+    },
+    {
+      "id": "fable",
+      "engine": "claude",
+      "model": "claude-fable-5-1",
+      "effort": "high",
+      "on": true,
+      "takes_over": "limit"
+    }
+  ],
+  "second": [],
+  "limit_max_wait_min": 30,
+  "review_rounds": 2,
+  "lang": "ru",
+  "legacy_codex_limit_file": "~/.claude/state/codex-limit-until"
+}

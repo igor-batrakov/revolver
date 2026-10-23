@@ -1,0 +1,6 @@
+#!/bin/bash
+# codex-review — revo in the compatibility mode of an older review script (REVO_AS=codex-review): arguments
+# [--hard] [<commit> | --base <branch>], exit codes 0/1/2 and the last output line are kept as they were.
+# Output and model prompts are in Russian in this mode. revo comes from REVO_BIN or PATH; REVO_FAIL_NOTE sets the
+# tail of the "no review" line.
+REVO_AS=codex-review exec "${REVO_BIN:-revo}" "$@"
