@@ -1,13 +1,15 @@
-# `revo … --json` and `revo apply` format (schema 1)
+# `revo … --json` and `revo apply` format (schema 2)
 
 The contract for GUIs and scripts. A client never reads or writes Revolver's files itself: only these commands.
 
 ## General
 
-- Every answer has `"schema": 1` and `"ok"`. Compatible new fields keep the schema number; an incompatible change
+- Every answer has `"schema": 2` and `"ok"`. Compatible new fields keep the schema number; an incompatible change
   gets a new number. A client must skip fields it does not know.
-- `revo version --json` → `{"schema": 1, "ok": true, "version": "0.2.0.dev0", "schemas": [1]}`. If the schema is not
+- `revo version --json` → `{"schema": 2, "ok": true, "version": "0.2.0.dev0", "schemas": [2]}`. If the schema is not
   supported, the client shows "update revo" rather than a parse error.
+- Schema 2 (from schema 1): blocks have a `role` (`required` | `fallback`), several required blocks give several
+  reviews per run (exit 3 for an incomplete review), `apply` has `add` and `remove`, the `missing_review` setting.
 - Times are epoch seconds only (integers). The client formats them.
 - JSON goes to stdout whatever the outcome, non-zero exit codes included. A human-readable error line is repeated in
   stderr.
@@ -28,12 +30,13 @@ The contract for GUIs and scripts. A client never reads or writes Revolver's fil
 | 4 | `config_changed`: `base` does not match the current `config_rev`. Re-read `revo ls --json` and show what changed |
 | 5 | `busy`: the config lock was not taken within 3 s (well below a typical GUI process timeout of 8 s). "Busy, retry" |
 
-A review has its own codes (0/1/2, plus 3 for `agy-review`), see the README.
+A review has its own codes: 0 — a review for every required block, 3 — some of them (incomplete), 1 — none,
+2 — a launch error; for `agy-review` 3 means the Gemini review was skipped. See the README.
 
 ### Error
 
 ```json
-{"schema": 1, "ok": false,
+{"schema": 2, "ok": false,
  "error": {"code": "invalid_effort", "block": "gemini", "field": "effort", "value": "max",
            "message": "new config: block 3 — effort 'max' for agy: allowed low/medium/high"}}
 ```
@@ -48,7 +51,7 @@ arguments to `ls`, `status`, `engines`, `version`, `doctor` give `usage`. An une
 |---|---|
 | `usage` | bad command arguments |
 | `invalid_json` | `apply` stdin or `chain.json` is not a JSON object |
-| `unsupported_schema` | the operations' `schema` is not 1 (or missing) |
+| `unsupported_schema` | the operations' `schema` is not 2 (or missing) |
 | `unsupported_version` | `version` in `chain.json` is not 1 |
 | `missing_field` | a required field is missing (`base` for `apply`; a block's `id`/`engine`/`model`/`effort`) |
 | `config_changed` | exit 4, see above; `value` is the `base` sent |
@@ -60,7 +63,8 @@ arguments to `ls`, `status`, `engines`, `version`, `doctor` give `usage`. An une
 | `invalid_value` | a value of the wrong type (`on` not a bool, `model` not a non-empty string, etc.) |
 | `invalid_effort` | the effort is not allowed for the engine (`revo engines --json`) |
 | `invalid_model` | the model name does not match `model_pattern` |
-| `invalid_takes_over` | `takes_over` is not one of `-`, `limit`, `any_fail` |
+| `invalid_takes_over` | `takes_over` is not one of `-`, `limit`, `any_fail`, or a required block has one other than `-` |
+| `invalid_role` | `role` is not `required` or `fallback` |
 | `unknown_engine` | the engine is not one of `codex`, `agy`, `claude` |
 | `duplicate_id` | a repeated `id` |
 | `unsupported_second` | a non-empty `second` (extra reviewers are not supported yet) |
@@ -69,7 +73,7 @@ arguments to `ls`, `status`, `engines`, `version`, `doctor` give `usage`. An une
 | `registry_invalid` | `revo hook install`: `~/.gemini/config/hooks.json` cannot be parsed and is not rewritten |
 | `hook_install_failed` | the hook was written, but the check after writing failed |
 | `registry_changed` | exit 4: `hooks.json` changed during `revo hook install`; someone else's edit was not overwritten, retry |
-| `not_git`, `no_enabled_blocks` | review only: not a git repository; no enabled blocks |
+| `not_git`, `no_enabled_blocks`, `no_required_blocks` | review only: not a git repository; no enabled blocks; no enabled required block (`apply` allows such a chain, `doctor` reports it) |
 | `config_exists`, `cli_missing` | `revo init`: a config already exists; no reviewer CLI in `PATH` |
 | `internal` | an unexpected revo crash (a bug in revo itself); the traceback is in stderr |
 | `io_error` | the config file cannot be read or written |
@@ -77,14 +81,15 @@ arguments to `ls`, `status`, `engines`, `version`, `doctor` give `usage`. An une
 ## `revo ls --json`
 
 ```json
-{"schema": 1, "ok": true,
+{"schema": 2, "ok": true,
  "config_path": "/Users/u/.config/revolver/chain.json",
  "state_path": "/Users/u/.local/state/revolver/limits.json",
  "config_rev": "defaults",
  "source": "defaults", "env": [], "repo_path": null, "repo_ignored": null,
- "chain": [{"id": "sol", "engine": "codex", "model": "gpt-6.1-sol", "effort": "max", "on": true, "takes_over": "-"}, "…"],
+ "chain": [{"id": "sol", "engine": "codex", "model": "gpt-6.1-sol", "effort": "max", "on": true, "takes_over": "-",
+            "role": "required"}, "…"],
  "effective": ["…"],
- "settings": {"review_rounds": 2}, "effective_settings": {"review_rounds": 2},
+ "settings": {"review_rounds": 2, "lang": null, "missing_review": "ask"}, "effective_settings": {"…": "…"},
  "state": {"sol": {"limit_until": 1792745400, "active": true, "limit_source": "revo", "account": null}, "…": {}},
  "effective_state": {"…": {}}}
 ```
@@ -93,8 +98,11 @@ Everything in the answer comes from one read of `chain.json`. With a concurrent 
 `effective` do not mix old and new.
 
 - `chain` is the global config (`config_path`; without the file, the built-in defaults) in the format `apply`
-  accepts. Every block has `on` and `takes_over`, even when the file lacks them. Block fields the client does not
-  know are shown as they are and never sent back.
+  accepts. Every block has `on`, `takes_over` and `role`, even when the file lacks them. In a chain where no block
+  has a `role` in the file, the first enabled block is `required` and the rest `fallback` (the meaning before
+  roles); the client shows these roles, and the first `apply` that sets a role writes them all into the file. A
+  client that saves the chain sends `role` for every block. Block fields the client does not know are shown as they
+  are and never sent back.
 - `config_rev` is the sha256 of the `chain.json` content, or `"defaults"` without the file. It goes to `apply` as
   `base`.
 - `source` is where the effective chain comes from: `defaults`, `global`, `repo` (`.revolver.json`, its path in
@@ -104,7 +112,8 @@ Everything in the answer comes from one read of `chain.json`. With a concurrent 
 - `settings` are the top-level settings of the global config that `apply` edits; `effective_settings` include a
   trusted `.revolver.json`. `review_rounds` is how many review runs an agent makes per commit (1–20, default 2);
   revo does not repeat reviews itself, the agent's rules read the number (`revo rounds`). `lang` is `en`, `ru` or
-  `null` when not set (then the environment decides).
+  `null` when not set (then the environment decides). `missing_review` is what the agent does when a required block
+  got no review while others did: `ask` (the commit waits for the user) or `note` (commit with a note).
 - `repo_ignored` is the path of a `.revolver.json` that exists but is not applied because it is not trusted
   (`revo trust`; any edit of the file drops trust). Otherwise `null`. Always `null` for a GUI with cwd `/`.
 - `state` is keyed by the `id`s of `chain`, `effective_state` by the `id`s of `effective`. There are two because one
@@ -119,7 +128,7 @@ Everything in the answer comes from one read of `chain.json`. With a concurrent 
 ## `revo status --json`
 
 ```json
-{"schema": 1, "ok": true, "state_path": "…/limits.json",
+{"schema": 2, "ok": true, "state_path": "…/limits.json",
  "limits": {"codex": {"until": 1792745400, "reason": "gpt-6.1-sol: resets 11:59 PM", "seen_at": 1792743600,
                       "source": "revo"}}}
 ```
@@ -130,7 +139,8 @@ contains CLI output (`tests/test_revo.sh` 45). `seen_at` is `null` for `legacy`.
 ## `revo engines --json`
 
 ```json
-{"schema": 1, "ok": true, "takes_over": ["-", "limit", "any_fail"],
+{"schema": 2, "ok": true, "takes_over": ["-", "limit", "any_fail"], "roles": ["required", "fallback"],
+ "takes_over_by_role": {"required": ["-"], "fallback": ["limit", "any_fail"]}, "missing_review": ["ask", "note"],
  "engines": [{"name": "codex", "display": "Codex", "efforts": ["low", "medium", "high", "xhigh", "max"],
               "models": ["default", "gpt-6.1-sol", "gpt-6-astra"], "custom_model": true,
               "model_pattern": "^[A-Za-z0-9._-]+$", "hard": true,
@@ -150,35 +160,52 @@ contains CLI output (`tests/test_revo.sh` 45). `seen_at` is `null` for `legacy`.
 Operations on stdin rather than a whole chain:
 
 ```json
-{"schema": 1, "base": "<config_rev>", "order": ["gemini", "sol", "astra", "fable"],
- "set": {"gemini": {"on": false}, "sol": {"effort": "xhigh"}}}
+{"schema": 2, "base": "<config_rev>",
+ "remove": ["astra"],
+ "add": [{"id": "opus", "engine": "claude", "model": "claude-opus-5-5", "effort": "high", "on": true,
+          "role": "required", "takes_over": "-"}],
+ "order": ["gemini", "sol", "fable", "opus"],
+ "set": {"gemini": {"on": false, "role": "fallback"}, "sol": {"effort": "xhigh"}}}
 ```
 
-- `base` is required. `order`, `set` and `settings` are optional.
-- `settings` edits only `review_rounds` (an integer 1–20) and `lang` (`en`, `ru` or `null`):
-  `{"settings": {"review_rounds": 3}}`. `"lang": null` removes `lang` from `chain.json`, and the language comes from
-  the environment again ("system default"); `diff.settings` then has `new: null`. For `review_rounds` `null` is an
-  error.
-- `order` is a permutation of the same `id`s. Blocks are added and removed only in the terminal (`revo add`, editing
-  the file).
-- `set` edits only `on` (bool), `model`, `effort` and `takes_over` (non-empty strings).
-- Under the lock (at most 3 s, else exit 5) revo compares `base`: a mismatch gives exit 4. Then it applies `order`,
-  then `set`, validates the result as when loading the config, and writes through a temporary file and rename.
-  Fields not in the operations stay as they were. If nothing changed, the file is not rewritten.
+- `base` is required. `remove`, `add`, `order`, `set` and `settings` are optional.
+- `remove` is a list of existing `id`s.
+- `add` is a list of new blocks, appended at the end: `id`, `engine`, `model`, `effort` required; `on`, `role`,
+  `takes_over` optional (defaults: on, fallback, `any_fail`). The client picks a free `id` (letters, digits, `._-`);
+  revo checks it like any block (`duplicate_id`, `invalid_id`, …).
+- `order` is a permutation of the `id`s after `remove` and `add`.
+- `set` edits only `on` (bool), `model`, `effort`, `takes_over` and `role` (non-empty strings). A `role` change
+  without `takes_over` gets the fitting one: `-` for `required`; a block that was required becomes a fallback with
+  `any_fail`.
+- `add`, `remove` and a `set` of a `role` first write every block's role into the file (in a chain without role
+  fields, the derived ones, see `ls`), so that no block silently changes its role: removing the last block with a
+  role does not turn a fallback into a required block. A new block without `role` is written as `fallback`, a
+  required one without `takes_over` gets `-`.
+- `settings` edits only `review_rounds` (an integer 1–20), `lang` (`en`, `ru` or `null`) and `missing_review`
+  (`ask`, `note`): `{"settings": {"review_rounds": 3}}`. `"lang": null` removes `lang` from `chain.json`, and the
+  language comes from the environment again ("system default"); `diff.settings` then has `new: null`. For
+  `review_rounds` `null` is an error.
+- A chain without an enabled required block is accepted (the user may switch reviews off); a review then gives
+  `no_required_blocks`, and `doctor` reports it. A client shows a warning.
+- Under the lock (at most 3 s, else exit 5) revo compares `base`: a mismatch gives exit 4. Then it applies `remove`,
+  `add`, `order`, `set`, `settings`, validates the result as when loading the config, and writes through a temporary
+  file and rename. Fields not in the operations stay as they were. If nothing changed, the file is not rewritten.
 - `--check` does the same validation and `base` comparison without writing or locking. A "what will change" window
   is built by the same code as the write.
 
 The answer is always JSON, no `--json` flag needed:
 
 ```json
-{"schema": 1, "ok": true, "check": false, "config_rev": "<new>",
+{"schema": 2, "ok": true, "check": false, "config_rev": "<new>",
  "chain": ["…the resulting chain in the ls format…"],
  "diff": {"order": {"old": ["sol", "astra", "gemini", "fable"], "new": ["gemini", "sol", "astra", "fable"]},
           "changes": [{"id": "gemini", "field": "on", "old": true, "new": false},
-                      {"id": "sol", "field": "effort", "old": "max", "new": "xhigh"}]}}
+                      {"id": "sol", "field": "effort", "old": "max", "new": "xhigh"}],
+          "added": [{"id": "opus", "…": "…"}], "removed": ["astra"], "settings": []}}
 ```
 
-`diff.order` is `null` when the order did not change. `diff.settings` is a list of `{field, old, new}` for changed
+`diff.order` is `null` when the order did not change. `diff.added` are the new blocks in the ls format,
+`diff.removed` the removed `id`s. `diff.settings` is a list of `{field, old, new}` for changed
 settings, empty when they were not touched. With `--check`, `config_rev` is the current one, the same that goes as
 `base` into the next `apply`.
 
@@ -188,7 +215,7 @@ if another session edited the config in between, the result is exit 4, not an ed
 ## `revo doctor --json`
 
 ```json
-{"schema": 1, "ok": true, "healthy": false,
+{"schema": 2, "ok": true, "healthy": false,
  "checks": [{"name": "config", "ok": true, "code": "ok", "detail": "…"},
             {"name": "cli:agy", "ok": true, "code": "ok", "detail": "/Users/u/.local/bin/agy"},
             {"name": "hook:agy", "ok": false, "code": "hook_missing", "detail": "…"}]}
@@ -201,7 +228,11 @@ stale registry entries that can be removed.
 
 ## Other `--json`
 
-- The review (`revo --json …`) is a run object: `ok`, `exit`, `reviewer`, `verdict`, `issues`, `attempts` and so on
-  (`revolver/cli.py`, `run_json`). A launch error gives an error object as above.
-- `revo dry --json` is the plan: `target`, `steps` (`id`, `engine`, `model`, `effort`, `when`, `argv`,
+- The review (`revo --json …`) is a run object (`revolver/cli.py`, `run_json`): `ok` (every required block got a
+  review), `exit`, `status` (`complete`, `partial`, `none`), `label`, `missing` (`id`s of required blocks without a
+  review), `missing_review`, `reviews` — one entry per required block: `required` (its `id`), `ok`, `reviewer`,
+  `verdict`, `issues`, `review`, `log`, `label`, `attempts`. The top-level `reviewer`, `verdict`, `issues`, `review`,
+  `log` are the first review (with one required block, the only one); top-level `attempts` are all of them. A launch
+  error gives an error object as above.
+- `revo dry --json` is the plan: `target`, `steps` (`id`, `engine`, `model`, `effort`, `role`, `when`, `argv`,
   `limit_until`).

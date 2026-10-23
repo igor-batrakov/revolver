@@ -21,8 +21,9 @@ def usage() -> str:
     return tr("""revo [--json] [--hard] [<коммит> | --base <ветка>]   ревью (по умолчанию — незакоммиченные изменения)
 revo ls [--json]                             цепочка: № / вкл / движок / модель / effort / подхватывает / лимит
 revo on N | off N | up N | down N            включить, выключить, поднять, опустить блок
-revo set N model=… effort=… takes_over=…     правка блока (effort проверяется по движку)
-revo add <engine> <model> <effort>           новый блок в конец, выключенный
+revo set N model=… effort=… takes_over=… role=…   правка блока (effort проверяется по движку;
+                                             role=required — обязательный, fallback — запасной)
+revo add <engine> <model> <effort>           новый блок в конец, выключенный, запасной
 revo apply [--check] < операции.json         правка цепочки операциями (для GUI, docs/json.md)
 revo status [--json] | reset [движок]        лимиты; сброс
 revo engines [--json] | version [--json]     движки (effort, модели, CLI); версия и схемы JSON
@@ -30,15 +31,18 @@ revo dry [цель]                              кого и в каком по�
 revo trust | untrust                         применять .revolver.json этого репозитория (до правки файла) / нет
 revo init [--yes]                            новая цепочка из установленных CLI (модель default; без --yes — показать)
 revo rounds [N]                              сколько прогонов ревью на коммит (умолч. 2): показать / задать
+revo missing [ask|note]                      обязательный без ревью: ждать вашего решения / коммит с примечанием
 revo doctor [--json]                         готова ли цепочка: конфиг, CLI, хуки ревьюеров (1 — есть проблемы)
 revo hook install [--yes]                    хук ревью для Gemini в ~/.gemini/config/hooks.json (без --yes — показать)
-Язык: REVO_LANG=ru|en > lang в chain.json > LANG. Коды: 0 — ревью есть; 1 — ревью не выполнено, решение за вами;
-2 — ошибка запуска или проверки; 4 — конфиг изменился (base не совпал); 5 — конфиг занят другой правкой.""",
+Язык: REVO_LANG=ru|en > lang в chain.json > LANG. Коды: 0 — ревью есть за каждого обязательного; 1 — ревью не
+выполнено, решение за вами; 3 — ревью неполное (revo missing); 2 — ошибка запуска или проверки; 4 — конфиг
+изменился (base не совпал); 5 — конфиг занят другой правкой.""",
               """revo [--json] [--hard] [<commit> | --base <branch>]   review (default: uncommitted changes)
 revo ls [--json]                             chain: # / on / engine / model / effort / takes over / limit
 revo on N | off N | up N | down N            enable, disable, move a block up or down
-revo set N model=… effort=… takes_over=…     edit a block (effort is checked per engine)
-revo add <engine> <model> <effort>           append a new disabled block
+revo set N model=… effort=… takes_over=… role=…   edit a block (effort is checked per engine;
+                                             role=required or fallback)
+revo add <engine> <model> <effort>           append a new disabled fallback block
 revo apply [--check] < ops.json              edit the chain with operations (for GUIs, docs/json.md)
 revo status [--json] | reset [engine]        limits; reset
 revo engines [--json] | version [--json]     engines (efforts, models, CLI); version and JSON schemas
@@ -46,16 +50,20 @@ revo dry [target]                            who would be called and in which or
 revo trust | untrust                         apply this repo's .revolver.json (until the file changes) / stop
 revo init [--yes]                            new chain from installed CLIs (model default; without --yes — preview)
 revo rounds [N]                              review rounds per commit (default 2): show / set
+revo missing [ask|note]                      required block without a review: the commit waits / commit with a note
 revo doctor [--json]                         is the chain ready: config, CLIs, reviewer hooks (1 — problems)
 revo hook install [--yes]                    Gemini review hook in ~/.gemini/config/hooks.json (without --yes — preview)
-Language: REVO_LANG=ru|en > lang in chain.json > LANG. Exit codes: 0 — reviewed; 1 — no review, your call;
-2 — launch or validation error; 4 — config changed (base mismatch); 5 — config busy.""")
+Language: REVO_LANG=ru|en > lang in chain.json > LANG. Exit codes: 0 — a review for every required block;
+1 — no review, your call; 3 — incomplete review (revo missing); 2 — launch or validation error; 4 — config changed
+(base mismatch); 5 — config busy.""")
 
 
 SUBCOMMANDS = {"ls", "on", "off", "up", "down", "set", "add", "apply", "status", "reset", "engines", "version",
-               "dry", "trust", "untrust", "doctor", "hook", "rounds", "init", "help"}
+               "dry", "trust", "untrust", "doctor", "hook", "rounds", "missing", "init", "help"}
 JSON_CMDS = {"ls", "status", "engines", "version", "dry", "doctor", "apply"}
-SCHEMA = 1   # schema of every --json (docs/json.md): compatible new fields keep the number
+# schema of every --json (docs/json.md): compatible new fields keep the number. 2: required and fallback blocks
+# (several reviews per run), apply add/remove
+SCHEMA = 2
 # engine CLIs are looked up here too: a GUI started from Finder has no PATH from ~/.zshrc
 BIN_DIRS = ("~/.local/bin", "/opt/homebrew/bin", "/usr/local/bin")
 
@@ -98,23 +106,44 @@ def fail(prefix: str, e: ConfigError, as_json: bool) -> int:
 ISSUE = re.compile(r"^[ \t*#>-]*(\d+)[.)]\s+(.+)$", re.M)
 
 
-def run_json(run: chain.Run, target: Target, code: int, prefix: str) -> dict:
-    win = run.winner
+def _review_json(win: chain.Attempt | None) -> dict:
     text = win.result.text if win else ""
     issues = [m.group(2).strip() for m in ISSUE.finditer(text)] if win else []
     verdict = None
     if win:
         verdict = "issues" if issues else ("clean" if NO_ISSUES.search(text) else "unknown")
+    return {"reviewer": ({**config.block_dict(win.block), "full_model": win.block.full_model()} if win else None),
+            "verdict": verdict, "issues": issues, "review": text, "log": win.result.log if win else None}
+
+
+def _attempts_json(attempts: list[chain.Attempt]) -> list[dict]:
+    return [{"id": a.block.id, "engine": a.block.engine, "model": a.block.full_model(),
+             "outcome": a.outcome, "rc": a.rc, "limit_until": a.until,
+             "output_tail": (a.result.raw[-400:] if a.result and not a.result.ok else None)}
+            for a in attempts]
+
+
+def run_json(run: chain.Run, target: Target, code: int, prefix: str, missing_review: str) -> dict:
+    """Top-level reviewer/verdict/issues/review/log are the first review (with one required block, the only one);
+    reviews has one entry per required block."""
     return {
-        "ok": run.ok, "exit": code, "target": {"kind": target.kind, "ref": target.ref, "hard": target.hard},
-        "reviewer": ({**config.block_dict(win.block), "full_model": win.block.full_model()} if win else None),
-        "verdict": verdict, "issues": issues, "review": text, "log": win.result.log if win else None,
-        "label": f"[{prefix}: {run.label}]" if run.ok else run.label,
-        "attempts": [{"id": a.block.id, "engine": a.block.engine, "model": a.block.full_model(),
-                      "outcome": a.outcome, "rc": a.rc, "limit_until": a.until,
-                      "output_tail": (a.result.raw[-400:] if a.result and not a.result.ok else None)}
-                     for a in run.attempts],
+        "ok": run.ok, "exit": code, "status": run.status,
+        "target": {"kind": target.kind, "ref": target.ref, "hard": target.hard},
+        **_review_json(run.winner),
+        "label": f"[{prefix}: {run.label}]" if run.status != "none" else run.label,
+        "missing": [c.required.id for c in run.missing], "missing_review": missing_review,
+        "reviews": [{"required": c.required.id, "ok": c.ok, **_review_json(c.winner), "label": c.label,
+                     "attempts": _attempts_json(c.attempts)} for c in run.covers],
+        "attempts": _attempts_json(run.attempts),
     }
+
+
+def missing_tail(missing_review: str) -> str:
+    """What the agent does with a commit when a required block got no review: wait (ask) or a note (note). A wrapper
+    may set the waiting words (REVO_FAIL_NOTE)."""
+    if missing_review == "note":
+        return tr("коммит с примечанием об этом", "commit with a note about it")
+    return os.environ.get("REVO_FAIL_NOTE") or tr("решение за вами", "your call")
 
 
 def review(args: list[str], as_json: bool, prefix: str) -> int:
@@ -134,19 +163,36 @@ def review(args: list[str], as_json: bool, prefix: str) -> int:
     if repo_chain:
         err(prefix, tr(f"цепочка из {loaded.chain_from}, а не из глобального конфига",
                        f"chain from {loaded.chain_from}, not from the global config"))
+    config.check_required(blocks)
     run = chain.run_chain(blocks, target, chain.Ctx(prefix, loaded.limit_max_wait))
-    if run.ok and repo_chain:
+    missing_review = loaded.data.get("missing_review", "ask")
+    if run.status != "none" and repo_chain:
         run.label += tr("; цепочка из .revolver.json репозитория", "; chain from the repo's .revolver.json")
-    code = 0 if run.ok else 1
+    if run.status == "partial":
+        # the line goes into the commit message: who gave no review and what to do with the commit
+        run.label += f" — {missing_tail(missing_review)}"
+    # 0: every required block reviewed; 3: some of them (docs/SPEC-stage3-chain.md §2); 1: none
+    code = {"complete": 0, "partial": 3, "none": 1}[run.status]
     if as_json:
-        emit_json(run_json(run, target, code, prefix))
-    elif run.ok:
-        print(run.winner.result.text)
+        emit_json(run_json(run, target, code, prefix, missing_review))
+    elif run.status != "none":
+        several = len(run.covers) > 1
+        for c in run.covers:
+            if c.ok:
+                if several:
+                    print(tr(f"— ревью {chain.who(c.winner.block, target)} —",
+                             f"— review by {chain.who(c.winner.block, target)} —"))
+                print(c.winner.result.text)
+                if several:
+                    print()
         print(f"[{prefix}: {run.label}]")
-    if not run.ok:
-        # a wrapper may set the tail of the failure line (REVO_FAIL_NOTE); otherwise it is neutral
-        tail = os.environ.get("REVO_FAIL_NOTE") or tr("решение за вами", "your call")
-        err(prefix, f"{run.label} — {tail}")
+    if run.status == "partial":
+        err(prefix, tr("ревью неполное: ", "incomplete review: ") + "; ".join(c.label for c in run.missing)
+            + f" — {missing_tail(missing_review)}")
+    elif run.status == "none":
+        # without a single review the commit always waits (the note option is only for an incomplete review); a
+        # wrapper may set the tail of the failure line (REVO_FAIL_NOTE), otherwise it is neutral
+        err(prefix, f"{run.label} — {missing_tail('ask')}")
     return code
 
 
@@ -167,9 +213,9 @@ def changed_files(target: Target) -> list[str]:
     return out("show", "--name-only", "--format=", target.ref)
 
 
-def agy_block(bid: str, full: str) -> Block:
+def agy_block(bid: str, full: str, role: str) -> Block:
     model, effort = agy.split_model(full)
-    return Block(bid, "agy", model, effort or "high", True, "any_fail")
+    return Block(bid, "agy", model, effort or "high", True, "any_fail", role)
 
 
 def agy_review(args: list[str], as_json: bool) -> int:
@@ -186,14 +232,14 @@ def agy_review(args: list[str], as_json: bool) -> int:
     if not os.environ.get("AGY_MODEL") and files and all(re.search(r"\.(md|txt|rst)$", f) for f in files):
         primary, fallback = fallback, ARGON
         err(prefix, f"изменены только документы — {primary}, запасная {fallback}")
-    blocks = [agy_block("primary", primary)]
+    blocks = [agy_block("primary", primary, "required")]
     # fallback equal to the primary (how codex-review calls it on a Codex limit): no second run
     if fallback != primary:
-        blocks.append(agy_block("fallback", fallback))
+        blocks.append(agy_block("fallback", fallback, "fallback"))
     run = chain.run_chain(blocks, target, chain.Ctx(prefix, 1800))
     code = 0 if run.ok else 3
     if as_json:
-        emit_json(run_json(run, target, code, prefix))
+        emit_json(run_json(run, target, code, prefix, "ask"))
     elif run.ok:
         print(run.winner.result.text)
         print(f"[{prefix}: {run.label}]")
@@ -229,8 +275,8 @@ def ls_json(loaded: config.Loaded) -> dict:
     return {"ok": True, "config_path": config.global_path(), "state_path": state.path(), "config_rev": loaded.rev,
             "source": source, "env": loaded.env, "repo_path": repo if repo in loaded.sources else None,
             "repo_ignored": loaded.repo_ignored,
-            "chain": [config.block_json(b) for b in loaded.global_data["chain"]],
-            "effective": [config.block_json(b) for b in loaded.data["chain"]],
+            "chain": config.chain_json(loaded.global_data["chain"]),
+            "effective": config.chain_json(loaded.data["chain"]),
             # lang is not in the defaults: null means the language comes from the environment
             "settings": {k: loaded.global_data.get(k) for k in config.SETTINGS},
             "effective_settings": {k: loaded.data.get(k) for k in config.SETTINGS},
@@ -243,17 +289,22 @@ def cmd_ls(as_json: bool) -> int:
         emit_json(ls_json(loaded))
         return 0
     lim = state.all_limits()
-    rows = [tuple(tr("№ вкл id движок модель effort подхватывает лимит", "# on id engine model effort takes_over limit")
-                  .split())]
+    rows = [tuple(tr("№ вкл id роль движок модель effort подхватывает лимит",
+                     "# on id role engine model effort takes_over limit").split())]
     for i, b in enumerate(loaded.blocks, 1):
         till = (lim.get(b.engine) or {}).get("until")
-        rows.append((str(i), tr("да", "yes") if b.on else tr("нет", "no"), b.id, b.engine, b.full_model(), b.effort,
-                     b.takes_over, tr(f"до {chain.fmt_till(till)}", f"until {chain.fmt_till(till)}") if till else "—"))
+        role = tr("обязательный", "required") if b.role == "required" else tr("запасной", "fallback")
+        rows.append((str(i), tr("да", "yes") if b.on else tr("нет", "no"), b.id, role, b.engine, b.full_model(),
+                     b.effort, b.takes_over,
+                     tr(f"до {chain.fmt_till(till)}", f"until {chain.fmt_till(till)}") if till else "—"))
     widths = [max(len(r[c]) for r in rows) for c in range(len(rows[0]))]
     for r in rows:
         print("  ".join(v.ljust(w) for v, w in zip(r, widths)).rstrip())
     print(tr(f"\nпрогонов ревью на коммит: {loaded.data['review_rounds']} (revo rounds N)",
              f"\nreview rounds per commit: {loaded.data['review_rounds']} (revo rounds N)"))
+    print(tr("обязательный без ревью: ", "required block without a review: ")
+          + (tr("коммит с примечанием", "commit with a note") if loaded.data["missing_review"] == "note"
+             else tr("коммит ждёт решения", "the commit waits for your call")) + " (revo missing ask|note)")
     print(tr("конфиг: ", "config: ") + " > ".join(reversed(loaded.sources)))
     if loaded.chain_from not in (config.global_path(), config.defaults_label()):
         print(tr(f"цепочка из {loaded.chain_from}; on/off/up/down/set/add правят {config.global_path()}",
@@ -292,6 +343,11 @@ def cmd_doctor(as_json: bool) -> int:
         if not engines:
             check("chain", False, tr("включённых блоков нет — ревью не запустится (revo on N)",
                                      "no enabled blocks — no review will run (revo on N)"), "no_enabled_blocks")
+        else:
+            try:
+                config.check_required(loaded.blocks)
+            except ConfigError as e:
+                check("chain", False, str(e), e.code)
         for e in engines:
             path = find_cli(e, fixed=False)
             check(f"cli:{e}", path is not None, path or tr(f"{e} не найден в PATH", f"{e} not found in PATH"),
@@ -413,21 +469,22 @@ def cmd_edit(cmd: str, rest: list[str]) -> int:
             ops["order"], i = ids, j
         elif cmd == "set":
             if len(rest) < 2:
-                raise Usage("revo set N model=… effort=… takes_over=…")
+                raise Usage("revo set N model=… effort=… takes_over=… role=…")
             fields = {}
             for kv in rest[1:]:
                 k, sep, v = kv.partition("=")
-                if not sep or k not in ("model", "effort", "takes_over") or not v:
-                    raise Usage(tr(f"{kv!r}: можно model=…, effort=…, takes_over=…",
-                                   f"{kv!r}: allowed model=…, effort=…, takes_over=…"))
+                if not sep or k not in ("model", "effort", "takes_over", "role") or not v:
+                    raise Usage(tr(f"{kv!r}: можно model=…, effort=…, takes_over=…, role=required|fallback",
+                                   f"{kv!r}: allowed model=…, effort=…, takes_over=…, role=required|fallback"))
                 fields[k] = v
             ops["set"] = {bid: fields}
         new, _, _ = config.change_global(lambda d: config.apply_ops(d, ops), rev)
-    b = config.block_json(new["chain"][i])
+    b = config.chain_json(new["chain"])[i]
+    role = tr("обязательный", "required") if b["role"] == "required" else tr("запасной", "fallback")
     print(tr(f"{i + 1}. {b['id']}: {b['engine']} {b['model']} effort {b['effort']}, "
-             f"{'вкл' if b['on'] else 'выкл'}, подхватывает {b['takes_over']} — {config.global_path()}",
+             f"{'вкл' if b['on'] else 'выкл'}, {role}, подхватывает {b['takes_over']} — {config.global_path()}",
              f"{i + 1}. {b['id']}: {b['engine']} {b['model']} effort {b['effort']}, "
-             f"{'on' if b['on'] else 'off'}, takes over {b['takes_over']} — {config.global_path()}"))
+             f"{'on' if b['on'] else 'off'}, {role}, takes over {b['takes_over']} — {config.global_path()}"))
     return 0
 
 
@@ -485,6 +542,21 @@ def cmd_rounds(rest: list[str]) -> int:
     return 0
 
 
+def cmd_missing(rest: list[str]) -> int:
+    """A required block without a review: ask (the commit waits) or note (commit with a note). Without an argument
+    show it, with one write it (the same path as apply)."""
+    if not rest:
+        print(config.load().data["missing_review"])
+        return 0
+    if len(rest) != 1 or rest[0] not in config.MISSING_REVIEW:
+        raise Usage("revo missing [ask|note]")
+    data, rev = config.read_global()
+    config.change_global(lambda d: config.apply_ops(d, {"settings": {"missing_review": rest[0]}}), rev)
+    print(tr(f"обязательный без ревью: {rest[0]} — {config.global_path()}",
+             f"required block without a review: {rest[0]} — {config.global_path()}"))
+    return 0
+
+
 def cmd_apply(rest: list[str]) -> int:
     if set(rest) - {"--check"}:
         raise Usage(tr("revo apply [--check] < операции.json", "revo apply [--check] < ops.json"))
@@ -503,7 +575,7 @@ def cmd_apply(rest: list[str]) -> int:
         raise ConfigError(tr("нет base — config_rev из revo ls --json", "no base — take config_rev from revo ls --json"),
                           "missing_field", field="base")
     new, rev, diff = config.change_global(lambda d: config.apply_ops(d, ops), ops["base"], write=not check)
-    emit_json({"ok": True, "check": check, "config_rev": rev, "chain": [config.block_json(b) for b in new["chain"]],
+    emit_json({"ok": True, "check": check, "config_rev": rev, "chain": config.chain_json(new["chain"]),
                "diff": diff})
     return 0
 
@@ -533,7 +605,9 @@ def cmd_engines(as_json: bool) -> int:
                      "custom_model": True, "model_pattern": config.MODEL_RE.pattern, "hard": m.HARD,
                      "installed": path is not None, "path": path})
     if as_json:
-        emit_json({"ok": True, "engines": rows, "takes_over": list(config.TAKES_OVER)})
+        emit_json({"ok": True, "engines": rows, "takes_over": list(config.TAKES_OVER), "roles": list(config.ROLES),
+                   "takes_over_by_role": {"required": ["-"], "fallback": ["limit", "any_fail"]},
+                   "missing_review": list(config.MISSING_REVIEW)})
         return 0
     for r in rows:
         print(tr(f"{r['name']}: effort {'/'.join(r['efforts'])}; модели {', '.join(r['models'])} или своя; "
@@ -565,7 +639,7 @@ def cmd_dry(rest: list[str], as_json: bool) -> int:
     if as_json:
         emit_json({"ok": True, "target": {"kind": target.kind, "ref": target.ref, "hard": target.hard},
                    "steps": [{"id": b.id, "engine": b.engine, "model": b.full_model(), "effort": b.effort,
-                              "when": cond, "argv": b.mod.argv(b, target),
+                              "role": b.role, "when": cond, "argv": b.mod.argv(b, target),
                               "limit_until": (lim.get(b.engine) or {}).get("until")} for b, cond in steps]})
         return 0
     print(tr("цель: ", "target: ") + target.human() + (tr(", состязательное", ", adversarial") if target.hard else ""))
@@ -626,6 +700,8 @@ def main(argv: list[str] | None = None) -> int:
                 return cmd_reset(rest)
             if cmd == "rounds":
                 return cmd_rounds(rest)
+            if cmd == "missing":
+                return cmd_missing(rest)
             if cmd == "init":
                 return cmd_init(rest)
             if cmd == "doctor":

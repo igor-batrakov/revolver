@@ -14,6 +14,8 @@ several minutes.
 
 - Exit 0: fix the findings or write down why a finding is not fixed. Put the last output line (who reviewed) into
   the commit message.
+- Exit 3: some required reviewer gave no review (the last line names it). If the line ends with "commit with a
+  note about it" (in Russian «коммит с примечанием об этом»), commit and say in the message which review is missing; otherwise do not commit, ask me.
 - Exit 1: nobody reviewed. Do not commit; ask me.
 - At most `revo rounds` review runs per commit. Fix the findings of the last run without another run, or write down
   why they are not fixed.
@@ -26,7 +28,8 @@ several minutes.
 compatibility mode (`REVO_AS`): the old arguments, exit codes and last output line are kept. In this mode output and
 model prompts are in Russian, as in the original scripts. New setups should call `revo` directly.
 
-- `codex-review [--hard] [<commit> | --base <branch>]` — the chain from your `chain.json`; exit 0, 1 or 2.
+- `codex-review [--hard] [<commit> | --base <branch>]` — the chain from your `chain.json`; exit 0, 1 or 2 (and 3
+  for an incomplete review, only with several required blocks).
   `REVO_FAIL_NOTE` sets the tail of the "no review" line (default: «решение за вами»).
 - `agy-review [<commit> | <base>..<branch>]` — Gemini only, with `AGY_MODEL` and `AGY_FALLBACK_MODEL`; exit 3 when
   neither model answered. Needs the agy review hook (`revo hook install`).

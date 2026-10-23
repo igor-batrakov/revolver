@@ -2,12 +2,15 @@
 trusted) > the global ~/.config/revolver/chain.json > built-in defaults. A layer with a "chain" key replaces the
 whole chain.
 
-takes_over: when a block takes over the review if there is no review yet before it:
-  limit    — someone earlier in the chain hit an account limit (only the codex adapter detects one for now);
-  any_fail — someone earlier failed for any reason;
-  -        — the first block. The condition is not checked for the first enabled block; "-" elsewhere is any_fail.
-With limit blocks a non-limit failure of the first block reaches nobody (see tests/chain-legacy.json). The built-in
-defaults are neutral: any failure goes to the next block.
+role: every enabled required block runs (in parallel); a fallback block reviews for the topmost required block above
+it that gave no review yet, when its takes_over condition holds (docs/SPEC-stage3-chain.md §1):
+  limit    — that required block, or a fallback already tried for it, hit an account limit (only the codex adapter
+             detects one for now);
+  any_fail — no review for any reason;
+  -        — a required block. On a fallback "-" means any_fail.
+A chain where no block has a role (older configs) keeps its old meaning: the first enabled block is required, the
+rest fall back. With limit blocks a non-limit failure of the first block reaches nobody (see tests/chain-legacy.json).
+The built-in defaults are neutral: any failure goes to the next block.
 """
 from __future__ import annotations
 
@@ -28,6 +31,9 @@ from .engines import ENGINES, agy
 from .i18n import tr
 
 TAKES_OVER = ("-", "limit", "any_fail")
+ROLES = ("required", "fallback")
+# a required block nobody reviewed for while others did: the commit waits for the user (ask) or goes in with a note
+MISSING_REVIEW = ("ask", "note")
 MODEL_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 DEFAULTS = {
@@ -46,6 +52,7 @@ DEFAULTS = {
     # how many review runs an agent makes per commit before writing down the remaining findings and committing.
     # revo does not repeat reviews itself: the agent's rules read the number (revo rounds)
     "review_rounds": 2,
+    "missing_review": "ask",
 }
 ROUNDS_MAX = 20
 LANGS = ("en", "ru")   # lang in the config: language of messages and model prompts; default from the environment, else en
@@ -72,6 +79,7 @@ class Block:
     effort: str
     on: bool = True
     takes_over: str = "any_fail"
+    role: str = "fallback"
 
     @property
     def mod(self):
@@ -148,7 +156,38 @@ def check_effort(engine: str, effort: str, block: str | None = None) -> None:
                           block=block, field="effort", value=effort)
 
 
-BLOCK_FIELDS = ("id", "engine", "model", "effort", "on", "takes_over")
+BLOCK_FIELDS = ("id", "engine", "model", "effort", "on", "takes_over", "role")
+
+
+def has_roles(chain: list[dict]) -> bool:
+    return any("role" in b for b in chain)
+
+
+def roles(chain: list[dict]) -> list[str]:
+    """The role of every block. In a chain without role fields the first enabled block is required (as before roles
+    existed); in a chain with them a block without one is a fallback."""
+    if has_roles(chain):
+        return [b.get("role", "fallback") for b in chain]
+    first = next((i for i, b in enumerate(chain) if b.get("on", True)), 0)
+    return ["required" if i == first else "fallback" for i in range(len(chain))]
+
+
+def materialize_roles(chain: list[dict]) -> None:
+    """Write the role of every block into it, so that later edits do not move them: without this, removing the last
+    block with a role would turn the chain back into one without roles, and a fallback would become required."""
+    for b, r in zip(chain, roles(chain)):
+        if "role" not in b:
+            b["role"] = r
+            if r == "required":
+                b["takes_over"] = "-"
+
+
+def check_required(blocks) -> None:
+    """A review needs at least one enabled required block: a fallback alone reviews for nobody."""
+    if not any(b.on and b.role == "required" for b in blocks):
+        raise ConfigError(tr("в цепочке нет включённого обязательного блока (revo set N role=required, revo on N)",
+                             "no enabled required block in the chain (revo set N role=required, revo on N)"),
+                          "no_required_blocks")
 
 
 def validate(data: dict, where: str | None = None) -> dict:
@@ -193,6 +232,15 @@ def validate(data: dict, where: str | None = None) -> dict:
             raise ConfigError(tr(f"{where}: блок {i} — takes_over {b.get('takes_over')!r}, допустимо {', '.join(TAKES_OVER)}",
                                  f"{where}: block {i} — takes_over {b.get('takes_over')!r}, allowed {', '.join(TAKES_OVER)}"),
                               "invalid_takes_over", block=bid, field="takes_over", value=b.get("takes_over"))
+        if "role" in b and b["role"] not in ROLES:
+            raise ConfigError(tr(f"{where}: блок {i} — role {b['role']!r}, допустимо {', '.join(ROLES)}",
+                                 f"{where}: block {i} — role {b['role']!r}, allowed {', '.join(ROLES)}"),
+                              "invalid_role", block=bid, field="role", value=b["role"])
+        # a required block always runs: a takeover condition on it would be silently ignored
+        if b.get("role") == "required" and b.get("takes_over", "any_fail") != "-":
+            raise ConfigError(tr(f"{where}: блок {i} — обязательный, takes_over только «-»",
+                                 f"{where}: block {i} — required, takes_over must be \"-\""),
+                              "invalid_takes_over", block=bid, field="takes_over", value=b.get("takes_over"))
         if b["id"] in ids:
             raise ConfigError(tr(f"{where}: id {b['id']!r} повторяется", f"{where}: id {b['id']!r} is repeated"), "duplicate_id", block=bid, field="id",
                               value=bid)
@@ -220,6 +268,11 @@ def validate(data: dict, where: str | None = None) -> dict:
     if not isinstance(r, int) or isinstance(r, bool) or not 1 <= r <= ROUNDS_MAX:
         raise ConfigError(tr(f"{where}: review_rounds — целое число от 1 до {ROUNDS_MAX}", f"{where}: review_rounds — an integer from 1 to {ROUNDS_MAX}"), "invalid_value",
                           field="review_rounds", value=r)
+    m = data.get("missing_review", "ask")
+    if m not in MISSING_REVIEW:
+        raise ConfigError(tr(f"{where}: missing_review — {' или '.join(MISSING_REVIEW)}",
+                             f"{where}: missing_review — {' or '.join(MISSING_REVIEW)}"), "invalid_value",
+                          field="missing_review", value=m)
     return data
 
 
@@ -238,9 +291,11 @@ def apply_env(data: dict, env=os.environ) -> list[str]:
             cx["effort"] = env["CODEX_EFFORT"]; used.append("CODEX_EFFORT")
         if env.get("CODEX_FALLBACK_MODEL"):
             # a Codex fallback model right after the main one, same effort, on any failure (as in the old script)
-            chain.insert(chain.index(cx) + 1, {"id": "codex-fallback", "engine": "codex",
-                                               "model": env["CODEX_FALLBACK_MODEL"], "effort": cx["effort"],
-                                               "on": cx.get("on", True), "takes_over": "any_fail"})
+            fb = {"id": "codex-fallback", "engine": "codex", "model": env["CODEX_FALLBACK_MODEL"],
+                  "effort": cx["effort"], "on": cx.get("on", True), "takes_over": "any_fail"}
+            if has_roles(chain):
+                fb["role"] = "fallback"
+            chain.insert(chain.index(cx) + 1, fb)
             used.append("CODEX_FALLBACK_MODEL")
     g = _first(chain, "agy")
     if g is not None and env.get("CODEX_LIMIT_GEMINI_MODEL"):
@@ -321,7 +376,7 @@ def load(env=os.environ, with_repo: bool = True) -> Loaded:
     if used:
         sources.append(tr("окружение: ", "environment: ") + ", ".join(used))
     validate(data, tr("итоговый конфиг (с переменными окружения)", "final config (with environment variables)"))
-    blocks = [Block(**{"on": True, "takes_over": "any_fail", **b}) for b in data["chain"]]
+    blocks = [Block(**b) for b in chain_json(data["chain"])]
     return Loaded(data, blocks, sources, chain_from, used, glob, config_rev(raw), ignored)
 
 
@@ -373,8 +428,8 @@ def trust(p: str, on: bool = True) -> dict:
 # --- editing the global config: revo apply and on/off/up/down/set/add (docs/json.md) ---
 
 LOCK_WAIT = 3   # s; well below a GUI's process timeout (8 s): the user sees "busy" rather than "timeout"
-EDITABLE = ("on", "model", "effort", "takes_over")
-SETTINGS = ("review_rounds", "lang")   # top-level fields that apply edits (settings)
+EDITABLE = ("on", "model", "effort", "takes_over", "role")
+SETTINGS = ("review_rounds", "lang", "missing_review")   # top-level fields that apply edits (settings)
 
 
 def config_rev(raw: bytes | None) -> str:
@@ -387,27 +442,82 @@ def read_global() -> tuple[dict, str]:
     return _with_global(raw), config_rev(raw)
 
 
-def block_json(b: dict) -> dict:
-    """A block with the on/takes_over defaults: as revo ls --json shows it and chain_diff compares it."""
-    out = dict(b)
-    out.setdefault("on", True)
-    out.setdefault("takes_over", "any_fail")
+def chain_json(chain: list[dict]) -> list[dict]:
+    """Blocks with the on/takes_over defaults and the role: as revo ls --json shows them and chain_diff compares them."""
+    out = []
+    for b, r in zip(chain, roles(chain)):
+        b = dict(b)
+        b.setdefault("on", True)
+        b.setdefault("takes_over", "any_fail")
+        b["role"] = r
+        if r == "required":
+            # a block that became required in a chain without roles keeps its old condition in the file; it is not
+            # checked for a required block, and shown as "-" so that a client can send the block back as it got it
+            b["takes_over"] = "-"
+        out.append(b)
     return out
 
 
 def chain_diff(old: list[dict], new: list[dict]) -> dict:
-    prev = {b["id"]: block_json(b) for b in old}
+    prev = {b["id"]: b for b in chain_json(old)}
+    cur = chain_json(new)
     changes = [{"id": b["id"], "field": k, "old": prev[b["id"]].get(k), "new": v}
-               for b in map(block_json, new) if b["id"] in prev
+               for b in cur if b["id"] in prev
                for k, v in b.items() if prev[b["id"]].get(k) != v]
     o, n = [b["id"] for b in old], [b["id"] for b in new]
-    return {"order": {"old": o, "new": n} if o != n else None, "changes": changes}
+    order = {"old": o, "new": n} if o != n else None
+    return {"order": order, "changes": changes, "added": [b for b in cur if b["id"] not in prev],
+            "removed": [x for x in o if x not in set(n)]}
+
+
+NEW_BLOCK = ("id", "engine", "model", "effort", "on", "role", "takes_over")
+
+
+def _add(data: dict, blocks) -> None:
+    if not isinstance(blocks, list) or not all(isinstance(b, dict) for b in blocks):
+        raise ConfigError(tr("add — список блоков", "add: a list of blocks"), "invalid_value", field="add")
+    ids = {b["id"] for b in data["chain"]}
+    for b in blocks:
+        bid = b.get("id") if isinstance(b.get("id"), str) else None
+        unknown = set(b) - set(NEW_BLOCK)
+        if unknown:
+            raise ConfigError(tr(f"add: неизвестные поля {', '.join(sorted(unknown))}",
+                                 f"add: unknown fields {', '.join(sorted(unknown))}"), "unknown_field",
+                              block=bid, field=sorted(unknown)[0])
+        # the id is checked here, not only by validate: order and set index blocks by id before validate runs, and a
+        # repeated id would replace the existing block there
+        if not bid:
+            raise ConfigError(tr("add: у блока нет id", "add: a block has no id"), "missing_field", field="id")
+        if bid in ids:
+            raise ConfigError(tr(f"id {bid!r} повторяется", f"id {bid!r} is repeated"), "duplicate_id", block=bid,
+                              field="id", value=bid)
+        ids.add(bid)
+        # validate checks the other fields together with the whole chain. The role is written explicitly: in a chain
+        # where nothing else is enabled a block without one would be derived as required
+        nb = dict(b)
+        nb.setdefault("role", "fallback")
+        if nb["role"] == "required":
+            nb.setdefault("takes_over", "-")
+        data["chain"].append(nb)
+
+
+def _remove(data: dict, ids) -> None:
+    known = {b["id"] for b in data["chain"]}
+    if not isinstance(ids, list) or not all(isinstance(x, str) for x in ids):
+        raise ConfigError(tr("remove — список id", "remove: a list of ids"), "invalid_value", field="remove")
+    for x in ids:
+        if x not in known:
+            raise ConfigError(tr(f"блока {x!r} нет в цепочке", f"no block {x!r} in the chain"), "unknown_block", block=x)
+    data["chain"] = [b for b in data["chain"] if b["id"] not in set(ids)]
 
 
 def apply_ops(data: dict, ops: dict) -> None:
-    """revo apply operations: order reorders the same ids, set touches only EDITABLE fields. Nothing else is
-    touched, so a GUI built for an older schema cannot erase fields it does not know."""
-    unknown = set(ops) - {"schema", "base", "order", "set", "settings"}
+    """revo apply operations, in this order: remove, add (appended), order (a permutation of the ids after them), set
+    (only EDITABLE fields), settings. Nothing else is touched, so a GUI built for an older schema cannot erase fields
+    it does not know. add, remove and a set of a role first write every block's role into it (materialize_roles):
+    otherwise the first block of a chain without roles would silently become a fallback, and removing the last block
+    with a role would silently make a fallback required."""
+    unknown = set(ops) - {"schema", "base", "order", "set", "settings", "add", "remove"}
     if unknown:
         raise ConfigError(tr(f"неизвестные операции: {', '.join(sorted(unknown))}", f"unknown operations: {', '.join(sorted(unknown))}"), "unknown_field",
                           field=sorted(unknown)[0])
@@ -424,6 +534,15 @@ def apply_ops(data: dict, ops: dict) -> None:
             data.pop(k, None)
         else:
             data[k] = v   # validate checks the value
+    sets = ops.get("set", {})
+    if not isinstance(sets, dict):
+        raise ConfigError(tr("set — объект {id: {поле: значение}}", "set: an object {id: {field: value}}"), "invalid_value", field="set")
+    if "add" in ops or "remove" in ops or any(isinstance(f, dict) and "role" in f for f in sets.values()):
+        materialize_roles(data["chain"])
+    if "remove" in ops:
+        _remove(data, ops["remove"])
+    if "add" in ops:
+        _add(data, ops["add"])
     by_id = {b["id"]: b for b in data["chain"]}
     order = ops.get("order")
     if order is not None:
@@ -432,9 +551,6 @@ def apply_ops(data: dict, ops: dict) -> None:
             raise ConfigError(tr(f"order — перестановка тех же id: {', '.join(by_id)}", f"order must reorder the same ids: {', '.join(by_id)}"), "order_mismatch",
                               field="order", value=order)
         data["chain"] = [by_id[x] for x in order]
-    sets = ops.get("set", {})
-    if not isinstance(sets, dict):
-        raise ConfigError(tr("set — объект {id: {поле: значение}}", "set: an object {id: {field: value}}"), "invalid_value", field="set")
     for bid, fields in sets.items():
         if bid not in by_id:
             raise ConfigError(tr(f"блока {bid!r} нет в цепочке", f"no block {bid!r} in the chain"), "unknown_block", block=bid)
@@ -449,6 +565,14 @@ def apply_ops(data: dict, ops: dict) -> None:
                                      f"{bid}: {k} — {'true or false' if k == 'on' else 'a non-empty string'}"),
                                   "invalid_value", block=bid, field=k, value=v)
             by_id[bid][k] = v
+        # a role change without takes_over gets the condition that fits it: "-" for a required block, and a fallback
+        # that was required falls back on any failure
+        if "role" in fields and "takes_over" not in fields:
+            b = by_id[bid]
+            if b["role"] == "required":
+                b["takes_over"] = "-"
+            elif b.get("takes_over", "any_fail") == "-":
+                b["takes_over"] = "any_fail"
 
 
 @contextmanager

@@ -53,6 +53,8 @@ case "$(cat '"$W"'/codex.mode)" in
   # a non-limit failure, while another session wrote a fresh Codex limit during the call
   failrace) T=$(( $(date +%s) + 1200 )); printf "{\"codex\": {\"until\": %s, \"reason\": \"другая\", \"seen_at\": %s}}" $T $T > '"$W"'/xdg/state/revolver/limits.json; echo "stream error"; exit 1;;
   unsupported) echo "ERROR: model_reasoning_effort \"max\" is not supported for this model"; exit 1;;
+  # a slow answer: several required blocks run in parallel (51)
+  slow) sleep 2;;
 esac
 echo "codex"; echo "Замечаний нет (codex)"; exit 0'
 mk agy '#!/bin/bash
@@ -63,12 +65,17 @@ case "$(cat '"$W"'/agy.mode)" in
   noformat) echo "Ожидаю ответа субагента"; exit 0;;
   perm) if [ ! -s '"$W"'/agy.perm-done ]; then echo 1 > '"$W"'/agy.perm-done; echo "no output produced: \"command\" permission"; exit 1; fi;;
   noenv) [ "${AGY_REVIEW:-}" = 1 ] || { echo "нет AGY_REVIEW"; exit 1; };;
+  slow) sleep 2;;
 esac
 echo "Замечаний нет"; exit 0'
 mk claude '#!/bin/bash
 echo "claude $*" >> '"$LOG"'
 echo "claude rgcfg=${RIPGREP_CONFIG_PATH:-}" >> '"$W"'/rg-env.txt
 if [ "$(cat '"$W"'/claude.mode)" = fail ]; then echo "API Error: overloaded"; exit 1; fi
+# fail-opus: only Opus fails (Fable answers), for the chains with several required blocks (51)
+case "$(cat '"$W"'/claude.mode)" in
+  fail-opus) case "$*" in *claude-opus-5-5*) echo "API Error: overloaded"; exit 1;; esac;;
+esac
 echo "1. a.php:3 — суть — сценарий"; exit 0'
 
 git -C "$W/repo" init -q; git -C "$W/repo" commit -q --allow-empty -m init
@@ -183,7 +190,7 @@ ok "13 AGY_TIMEOUT" 'grep -q -- "--print-timeout 5s" "$LOG"'
 
 # 14. default revo ls, off/on, up/down
 rv ls
-ok "14 ls: 4 blocks, astra off" '[ $RC -eq 0 ] && grep -qE "^2 +нет +astra" <<<"$OUT" && grep -qE "^3 +да +gemini +agy +gemini-3.8-flash-high +high +limit" <<<"$OUT"'
+ok "14 ls: 4 blocks, astra off" '[ $RC -eq 0 ] && grep -qE "^2 +нет +astra" <<<"$OUT" && grep -qE "^3 +да +gemini +запасной +agy +gemini-3.8-flash-high +high +limit" <<<"$OUT"'
 rv off 3
 setm limit ok ok; clear_state; r
 ok "14 off 3: on a limit Fable right away" '[ $RC -eq 0 ] && ! grep -q "^agy" "$LOG" && grep -q "Codex в лимите до .* — ревью сделал claude-fable-5-1, effort high\]$" <<<"$(last)"'
@@ -202,7 +209,7 @@ ok "15 set 1 effort=xhigh model=gpt-6.2" '[ $RC -eq 0 ] && grep -q "^codex .*gpt
 rv set 9 effort=high
 ok "15 set on a missing block: exit 2" '[ $RC -eq 2 ]'
 rv add claude claude-opus-5-5 high; rv ls
-ok "15 add: at the end, off" 'grep -qE "^5 +нет +claude +claude +claude-opus-5-5 +high +any_fail" <<<"$OUT"'
+ok "15 add: at the end, off" 'grep -qE "^5 +нет +claude +запасной +claude +claude-opus-5-5 +high +any_fail" <<<"$OUT"'
 rv add claude claude-opus-5-5 turbo
 ok "15 add with a bad effort: exit 2" '[ $RC -eq 2 ]'
 legacy_cfg
@@ -499,6 +506,69 @@ OUT=$(cd "$W/repo" && env -u REVO_LANG -u LC_ALL -u LC_MESSAGES LANG=ru_RU.UTF-8
 ok "50 without REVO_LANG and lang: by LANG (ru_RU gives ru)" 'grep -q "^№ *вкл" <<<"$OUT"'
 OUT=$(cd "$W/repo" && env -u REVO_LANG -u LC_ALL -u LC_MESSAGES -u LANG "$B/revo" ls 2>&1)
 ok "50 nothing set: en" 'grep -q "^# *on *id" <<<"$OUT"'
+legacy_cfg; clear_state
+
+# 51. required and fallback blocks (docs/SPEC-stage3-chain.md §1–2): the SPEC example chain
+roles_cfg() {
+  cat > "$CFG" <<EOF
+{"chain": [
+  {"id": "sol", "engine": "codex", "model": "gpt-6.1-sol", "effort": "max", "role": "required", "takes_over": "-"},
+  {"id": "gemini", "engine": "agy", "model": "gemini-3.8-flash", "effort": "high", "role": "fallback", "takes_over": "limit"},
+  {"id": "fable", "engine": "claude", "model": "claude-fable-5-1", "effort": "high", "role": "fallback", "takes_over": "any_fail"},
+  {"id": "opus", "engine": "claude", "model": "claude-opus-5-5", "effort": "high", "role": "required", "takes_over": "-"}
+], "missing_review": "${1:-ask}"}
+EOF
+}
+roles_cfg
+setm ok ok ok; clear_state; rv
+ok "51 all answer: two reviews, exit 0, no fallback called" '[ $RC -eq 0 ] && [ "$(last)" = "[revo: модель gpt-6.1-sol, effort max; модель claude-opus-5-5, effort high]" ] && ! grep -q "^agy" "$LOG" && [ "$(grep -c "^claude" "$LOG")" -eq 1 ] && grep -q "— ревью Codex gpt-6.1-sol, effort max —" <<<"$OUT" && grep -q "— ревью claude-opus-5-5, effort high —" <<<"$OUT"'
+setm limit ok ok; clear_state; rv
+ok "51 Codex limit: Gemini reviews for it, Opus as usual" '[ $RC -eq 0 ] && grep -q "^\[revo: Codex в лимите до .* — ревью сделал Gemini gemini-3.8-flash-high; модель claude-opus-5-5, effort high\]$" <<<"$(last)" && [ "$(grep -c "^claude" "$LOG")" -eq 1 ]'
+setm limit fail ok; clear_state; rv
+ok "51 Codex limit, Gemini did not answer: Fable covers Codex" '[ $RC -eq 0 ] && grep -q "Codex в лимите до .*, Gemini не ответил — ревью сделал claude-fable-5-1, effort high; модель claude-opus-5-5" <<<"$(last)" && [ "$(grep -c "^claude" "$LOG")" -eq 2 ]'
+setm fail ok ok; clear_state; rv
+ok "51 Codex fails without a limit: Gemini (limit) skipped, Fable (any_fail) covers" '[ $RC -eq 0 ] && ! grep -q "^agy" "$LOG" && grep -q "модель claude-fable-5-1 — запасная, gpt-6.1-sol недоступна" <<<"$(last)"'
+setm ok ok fail-opus; clear_state; rv
+ok "51 Opus fails: nobody below it, Fable above is not called, exit 3, the commit waits" '[ $RC -eq 3 ] && [ "$(grep -c "^claude" "$LOG")" -eq 1 ] && grep -q "^\[revo: модель gpt-6.1-sol, effort max; РЕВЬЮ CLAUDE НЕ ВЫПОЛНЕНО (claude-opus-5-5) — решение за вами\]$" <<<"$(last)" && grep -q "^revo: ревью неполное: РЕВЬЮ CLAUDE НЕ ВЫПОЛНЕНО (claude-opus-5-5) — решение за вами$" <<<"$OUT"'
+roles_cfg note
+setm ok ok fail-opus; clear_state; rv
+ok "51 missing_review note: commit with a note, still exit 3" '[ $RC -eq 3 ] && grep -q "— коммит с примечанием об этом\]$" <<<"$(last)"'
+setm limit fail fail; clear_state; rv
+ok "51 nobody answers: exit 1, waits even with note" '[ $RC -eq 1 ] && grep -q "— решение за вами$" <<<"$OUT" && ! grep -q "примечанием" <<<"$OUT"'
+roles_cfg
+setm ok ok fail-opus; clear_state; rvo --json
+ok "51 --json: status partial, missing, one entry per required block" '[ $RC -eq 3 ] && python3 -c "import json,sys; d=json.loads(sys.argv[1]); assert d[\"schema\"]==2 and d[\"status\"]==\"partial\" and d[\"ok\"] is False and d[\"exit\"]==3 and d[\"missing\"]==[\"opus\"] and d[\"missing_review\"]==\"ask\" and [(r[\"required\"], r[\"ok\"]) for r in d[\"reviews\"]]==[(\"sol\", True), (\"opus\", False)] and d[\"reviewer\"][\"id\"]==\"sol\"" "$OUT"'
+rv dry
+ok "51 dry: required and fallback named" '[ $RC -eq 0 ] && grep -q "^1\. sol: .* — обязательный" <<<"$OUT" && grep -q "^2\. gemini: .* — запасной: за обязательного выше, если у него был лимит" <<<"$OUT" && grep -q "^4\. opus: .* — обязательный" <<<"$OUT"'
+# parallel: two slow required blocks take about one delay, not two
+cat > "$CFG" <<EOF
+{"chain": [
+  {"id": "sol", "engine": "codex", "model": "gpt-6.1-sol", "effort": "max", "role": "required", "takes_over": "-"},
+  {"id": "gem", "engine": "agy", "model": "gemini-3.8-flash", "effort": "high", "role": "required", "takes_over": "-"},
+  {"id": "gem2", "engine": "agy", "model": "gemini-3.8-flash", "effort": "high", "role": "fallback", "takes_over": "limit"},
+  {"id": "fable", "engine": "claude", "model": "claude-fable-5-1", "effort": "high", "role": "fallback", "takes_over": "limit"}
+]}
+EOF
+setm slow slow ok; clear_state; T0=$(date +%s); rv; T1=$(date +%s)
+ok "51 two required blocks run in parallel (2 s each, under 4 s together)" '[ $RC -eq 0 ] && [ $((T1 - T0)) -lt 4 ] && grep -q "^codex" "$LOG" && [ "$(grep -c "^agy" "$LOG")" -eq 1 ]'
+setm limit ok ok; clear_state; rv
+ok "51 a fallback with the model of a required block that reviewed is skipped: Fable instead" '[ $RC -eq 0 ] && [ "$(grep -c "^agy" "$LOG")" -eq 1 ] && grep -q "ревью сделал claude-fable-5-1" <<<"$(last)"'
+cat > "$CFG" <<EOF
+{"chain": [
+  {"id": "sol", "engine": "codex", "model": "gpt-6.1-sol", "effort": "max", "role": "required", "takes_over": "-"},
+  {"id": "sol-x", "engine": "codex", "model": "gpt-6.1-sol", "effort": "xhigh", "role": "required", "takes_over": "-"}
+]}
+EOF
+setm ok ok ok; clear_state; rv
+ok "51 two required Codex blocks with one model: separate log files" '[ $RC -eq 0 ] && [ "$(grep -o "полный ход ревью: [^)]*" <<<"$OUT" | sort -u | wc -l)" -eq 2 ] && grep -q "gpt-6.1-sol-sol-x.log" <<<"$OUT"'
+cat > "$CFG" <<EOF
+{"chain": [
+  {"id": "sol", "engine": "codex", "model": "gpt-6.1-sol", "effort": "max", "role": "fallback", "takes_over": "any_fail"},
+  {"id": "opus", "engine": "claude", "model": "claude-opus-5-5", "effort": "high", "role": "required", "on": false, "takes_over": "-"}
+]}
+EOF
+setm ok ok ok; clear_state; rv
+ok "51 no enabled required block: exit 2, nobody called" '[ $RC -eq 2 ] && grep -q "нет включённого обязательного" <<<"$OUT" && [ ! -s "$LOG" ]'
 legacy_cfg; clear_state
 
 echo "total: $PASS ok, $FAIL fail (test directory: $W)"

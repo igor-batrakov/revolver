@@ -263,7 +263,8 @@ def run(block, target: Target, ctx) -> Result:
     # `codex review` prints its whole work log (hundreds of KB): all of it goes to a log file, the screen gets the
     # summary after the last "codex" line. Joined with "/" rather than os.path.join: the path in the output stays
     # byte for byte as in the replaced script (`${TMPDIR:-/tmp}/…`, with `//`)
-    log = (os.environ.get("TMPDIR") or "/tmp") + f"/{ctx.prefix}-{os.getpid()}-{block.model}.log"
+    tag = f"-{block.id}" if ctx.tag_logs else ""
+    log = (os.environ.get("TMPDIR") or "/tmp") + f"/{ctx.prefix}-{os.getpid()}-{block.model}{tag}.log"
     with open(log, "w") as f:
         f.write(out + "\n")
     lines = out.split("\n")

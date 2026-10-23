@@ -1,8 +1,9 @@
 # Revolver
 
-A code review chain for coding agents. Reviewers (Codex, Claude, Gemini CLIs) stand in blocks, in order. When one
-fails (an account limit, an error, an empty answer), the revolver turns to the next one. Blocks can be switched on
-and off, reordered, and given another model or effort. The command is `revo`.
+A code review chain for coding agents. Reviewers (Codex, Claude, Gemini CLIs) stand in blocks, in order. Required
+blocks always review; when one fails (an account limit, an error, an empty answer), a fallback block below it
+reviews instead. Blocks can be switched on and off, reordered, and given another model or effort. The command is
+`revo`.
 
 Every reviewer is read-only and limited to the repository under review (see [SECURITY.md](SECURITY.md)).
 
@@ -27,10 +28,11 @@ revo calls them as they are, with your own accounts.
 
 ```
 revo [--json] [--hard] [<commit> | --base <branch>]   review (default: uncommitted changes)
-revo ls [--json]                             chain: # / on / engine / model / effort / takes over / limit
+revo ls [--json]                             chain: # / on / role / engine / model / effort / takes over / limit
 revo on N | off N | up N | down N            enable, disable, move a block up or down
-revo set N model=… effort=… takes_over=…     edit a block (effort is checked per engine)
-revo add <engine> <model> <effort>           append a new disabled block
+revo set N model=… effort=… takes_over=… role=…   edit a block (effort is checked per engine;
+                                             role=required or fallback)
+revo add <engine> <model> <effort>           append a new disabled fallback block
 revo apply [--check] < ops.json              edit the chain with operations (for GUIs, docs/json.md)
 revo status [--json] | reset [engine]        limits; reset
 revo engines [--json] | version [--json]     engines (efforts, models, CLI); version and JSON schemas
@@ -38,6 +40,7 @@ revo dry [target]                            who would be called and in which or
 revo trust | untrust                         apply this repo's .revolver.json (until the file changes) / stop
 revo init [--yes]                            new chain from installed CLIs (model default; without --yes — preview)
 revo rounds [N]                              review rounds per commit (default 2): show / set
+revo missing [ask|note]                      required block without a review: the commit waits / commit with a note
 revo doctor [--json]                         is the chain ready: config, CLIs, reviewer hooks (1 — problems)
 revo hook install [--yes]                    Gemini review hook in ~/.gemini/config/hooks.json (without --yes — preview)
 ```
@@ -45,11 +48,14 @@ revo hook install [--yes]                    Gemini review hook in ~/.gemini/con
 `--hard` asks for an adversarial review (data changes, migrations, money, deletions) where the engine supports it.
 
 The last output line says who reviewed, e.g. `[revo: model gpt-6.1-sol, effort max]` or
-`[revo: Codex limited until 23.10 14:30 — reviewed by Claude default, effort high]`. Put it into the commit message.
+`[revo: Codex limited until 23.10 14:30 — reviewed by Claude default, effort high]`; with several required blocks,
+one part per block, joined by `; `. Put it into the commit message.
 
-Exit codes: 0 — reviewed; 1 — no review, your call; 2 — launch or validation error; 4 — the config changed during an
-edit (`base` mismatch); 5 — the config is busy with another edit for more than 3 s. With `--json` the answer is JSON
-in stdout whatever the outcome; the format is in [docs/json.md](docs/json.md).
+Exit codes: 0 — a review for every required block; 1 — no review at all, your call; 3 — incomplete: some required
+block got no review (the last line names it, and `missing_review` says what to do: `ask` — the commit waits for you,
+`note` — commit with a note about it; without any review the commit always waits); 2 — launch or validation error;
+4 — the config changed during an edit (`base` mismatch); 5 — the config is busy with another edit for more than 3 s.
+With `--json` the answer is JSON in stdout whatever the outcome; the format is in [docs/json.md](docs/json.md).
 
 `review_rounds` (`revo rounds`) is how many review runs an agent makes per commit before it fixes or writes down the
 remaining findings and commits. revo does not repeat reviews itself: the agent's rules read the number. An example
@@ -65,25 +71,40 @@ The built-in defaults are `codex` → `claude` → `agy`, all with model `defaul
 its own), effort `high`; any failure hands the review to the next block. `revo init` builds the same from the CLIs
 found in `PATH`.
 
-`takes_over` says when a block takes over if there is no review yet before it:
+Every block has a `role`, and the chain is read top to bottom:
 
-- `any_fail` — someone earlier failed for any reason;
-- `limit` — someone earlier hit an account limit (only the codex adapter detects limits for now);
-- `-` — the first block. The first enabled block is always called; `-` elsewhere means `any_fail`.
+- `required` — always runs. Several required blocks run in parallel, and each must get a review.
+- `fallback` — runs only for a required block **above it** that gave no review: for the topmost such block whose
+  failure fits its `takes_over`. One fallback covers one required block; if it fails too, the next one below tries.
+  A fallback with the same model and effort as a required block that already reviewed is skipped.
 
-With `limit` blocks a non-limit failure of the first reviewer (an unknown model, a rejected effort) reaches nobody:
-you see the error instead of a silent review by a weaker model. An example in this style:
+`takes_over` of a fallback says which failure it covers:
+
+- `any_fail` — no review for any reason;
+- `limit` — an account limit (of the required block or of a fallback already tried for it; only the codex adapter
+  detects limits for now).
+
+A required block has `takes_over` `-`. A chain where no block has a `role` (an older config) keeps its old meaning:
+the first enabled block is required, the rest are fallbacks. The first edit that sets a role writes these roles into
+the file.
+
+With `limit` fallbacks a non-limit failure of the required reviewer (an unknown model, a rejected effort) reaches
+nobody: you see the error instead of a silent review by a weaker model. An example: Codex and Opus both review;
+Gemini covers a Codex limit; Fable covers Codex for any failure. Nothing is below Opus, so a failed Opus makes the
+review incomplete (exit 3); a fallback for every required block goes at the bottom.
 
 ```json
 {
   "version": 1,
   "chain": [
-    {"id": "sol", "engine": "codex", "model": "gpt-6.1-sol", "effort": "max", "on": true, "takes_over": "-"},
-    {"id": "gemini", "engine": "agy", "model": "gemini-3.8-flash", "effort": "high", "on": true, "takes_over": "limit"},
-    {"id": "fable", "engine": "claude", "model": "claude-fable-5-1", "effort": "high", "on": true, "takes_over": "limit"}
+    {"id": "sol", "engine": "codex", "model": "gpt-6.1-sol", "effort": "max", "role": "required", "takes_over": "-"},
+    {"id": "gemini", "engine": "agy", "model": "gemini-3.8-flash", "effort": "high", "role": "fallback", "takes_over": "limit"},
+    {"id": "fable", "engine": "claude", "model": "claude-fable-5-1", "effort": "high", "role": "fallback", "takes_over": "any_fail"},
+    {"id": "opus", "engine": "claude", "model": "claude-opus-5-5", "effort": "high", "role": "required", "takes_over": "-"}
   ],
   "limit_max_wait_min": 30,
-  "review_rounds": 2
+  "review_rounds": 2,
+  "missing_review": "ask"
 }
 ```
 
@@ -91,11 +112,12 @@ Fields of `~/.config/revolver/chain.json`:
 
 | Field | Meaning |
 |---|---|
-| `chain` | blocks in order: `id` (letters, digits, `._-`), `engine` (`codex`, `claude`, `agy`), `model` (`default` or a name of letters, digits, `._-`), `effort` (codex and claude: low/medium/high/xhigh/max; agy: low/medium/high, appended to the model name), `on`, `takes_over` |
+| `chain` | blocks in order: `id` (letters, digits, `._-`), `engine` (`codex`, `claude`, `agy`), `model` (`default` or a name of letters, digits, `._-`), `effort` (codex and claude: low/medium/high/xhigh/max; agy: low/medium/high, appended to the model name), `on`, `role`, `takes_over` |
 | `limit_max_wait_min` | the longest a recorded account limit keeps an engine out, minutes (30) |
-| `review_rounds` | review runs per commit for the agent's rules (2) |
+| `review_rounds` | review runs per commit for the agent's rules (2); one number for the whole chain, a trusted `.revolver.json` may set its own |
+| `missing_review` | a required block without a review while others reviewed: `ask` (the commit waits) or `note` (commit with a note) |
 | `lang` | `en` or `ru`; absent means the environment decides |
-| `second` | reserved, must be `[]` |
+| `second` | reserved, must be `[]` (several required blocks do this job) |
 | `legacy_codex_limit_file` | optional: a file where an older script kept the Codex limit (epoch seconds); read only when set |
 
 Config layers: environment variables > `.revolver.json` at the repository root (after `revo trust`) >
@@ -116,7 +138,9 @@ revo dry                            who a review of uncommitted changes would ca
 revo off 3 · revo on 2              disable, enable a block (the number is the first column of revo ls)
 revo up 2 · revo down 2             move a block
 revo set 1 effort=xhigh             change effort, model or takes_over
-revo add claude claude-opus-5-5 high   a new disabled block at the end
+revo set 4 role=required            make a block required (takes_over becomes -)
+revo add claude claude-opus-5-5 high   a new disabled fallback block at the end
+revo missing note                   an incomplete review: commit with a note instead of waiting
 ```
 
 The first edit (or `revo init --yes`) creates `chain.json`. All edits, from the terminal and through `revo apply`,
