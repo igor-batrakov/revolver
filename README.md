@@ -1,6 +1,6 @@
 # Revolver
 
-A code review chain for coding agents. Reviewers (Codex, Claude, Gemini CLIs) stand in blocks, in order. Required
+A code review chain for coding agents. Reviewers (the Codex and Claude CLIs, the Gemini API) stand in blocks, in order. Required
 blocks always review; when one fails (an account limit, an error, an empty answer), a fallback block below it
 reviews instead. Blocks can be switched on and off, reordered, and given another model or effort. The command is
 `revo`.
@@ -15,34 +15,70 @@ macOS and Linux, Python 3.9 or newer, standard library only. Windows is not supp
 pipx install git+https://github.com/igor-batrakov/revolver   # or: uv tool install git+https://…
 revo init                         # preview a chain from the CLIs found in PATH
 revo init --yes                   # write it to ~/.config/revolver/chain.json
-revo hook install --yes           # only if the chain has Gemini (agy): its read-only hook
 revo doctor                       # is everything ready
 ```
 
 The package is `revolver-review`; it is not on PyPI yet.
 
-You need at least one reviewer CLI: `codex` (OpenAI Codex), `claude` (Claude Code) or `agy` (Google Antigravity).
-revo calls them as they are, with your own accounts.
+You need at least one reviewer: the `codex` (OpenAI Codex) or `claude` (Claude Code) CLI, or Gemini (an API key for
+the `gemini` engine, or a gcloud login for `vertex`). revo calls the CLIs as they are, with your own accounts.
+
+**Gemini through the API (`gemini` engine).** No CLI: revo calls the Gemini API (`generateContent`) itself with
+your key from `GEMINI_API_KEY` or, on macOS, the keychain:
+
+```
+security add-generic-password -s revolver-gemini -a api-key -w   # asks for the key, keeps it out of shell history
+revo add gemini gemini-3.8-flash high   # a disabled fallback block at the end; revo on N, then revo doctor
+```
+
+The model has no access to your files. revo sends it the project rules (`AGENTS.md`), the diff of the target and the
+changed files after the change; secret files are left out, and a payload that looks like it holds a secret is not
+sent. Over 600 KB only the diff is sent; a bigger diff gets no review (the chain goes on). `effort` (low/medium/high,
+and xhigh where the model takes it: `revo engines` shows the levels of each model) is the model's thinking level; `--hard` is an adversarial prompt. An HTTP 429 is a plain failure, no limit is
+recorded.
+
+**Gemini on Vertex AI (`vertex` engine).** The same review through Google Cloud, authorised by your `gcloud` login
+instead of a key — for organisations that disallow API keys, or to pay with Google Cloud credits. revo takes a
+short-lived token from `gcloud auth print-access-token` (never printed) and the project from `REVO_VERTEX_PROJECT` or
+`gcloud config get-value project`; the project is billed (`x-goog-user-project`). Enable the Vertex AI API
+(`aiplatform.googleapis.com`) in the project first.
+
+```
+gcloud config set project <project-id>
+revo add vertex gemini-3.8-flash high
+```
+
+**agy (Google Antigravity) is disabled.** Google's terms do not allow driving agy from third-party tools on consumer
+plans, and accounts have been suspended for it. The `agy` engine and the `agy-review` wrapper never start agy: an
+agy block fails at once (the chain goes on as if Gemini failed), `agy-review` exits 1. The engine code stays only so
+that existing configs still load.
 
 ## Commands
 
 ```
 revo [--json] [--hard] [<commit> | --base <branch>]   review (default: uncommitted changes)
+revo --auto [--json] [--min 1|2] [--hard] [--base <commit>]   after a commit: revo picks the review level
+revo level [--json] [--min 1|2] [--hard] [--base <commit>]    the level only: reasons, debt, secrets
+revo hook pre-push [--yes]                   git hook: a push waits for the needed review (without --yes — preview)
+revo rule [--yes [AGENTS.md|CLAUDE.md]]      the agent rule: print / append to the project file
+revo accept <commit>                         count the history up to the commit as reviewed (in a terminal, y/N)
 revo ls [--json]                             chain: # / on / role / engine / model / effort / takes over / limit
 revo on N | off N | up N | down N            enable, disable, move a block up or down
 revo set N model=… effort=… takes_over=… role=…   edit a block (effort is checked per engine;
-                                             role=required or fallback)
+                                             role=required or fallback; project=<id>|- — the Google
+                                             Cloud project of a vertex block)
 revo add <engine> <model> <effort>           append a new disabled fallback block
 revo apply [--check] < ops.json              edit the chain with operations (for GUIs, docs/json.md)
 revo status [--json] | reset [engine]        limits; reset
 revo engines [--json] | version [--json]     engines (efforts, models, CLI); version and JSON schemas
+revo models [--refresh] [--json]             model lists from the providers (fetched when older than a day or --refresh)
 revo dry [target]                            who would be called and in which order, without running
 revo trust | untrust                         apply this repo's .revolver.json (until the file changes) / stop
 revo init [--yes]                            new chain from installed CLIs (model default; without --yes — preview)
 revo rounds [N]                              review rounds per commit (default 2): show / set
 revo missing [ask|note]                      required block without a review: the commit waits / commit with a note
 revo doctor [--json]                         is the chain ready: config, CLIs, reviewer hooks (1 — problems)
-revo hook install [--yes]                    Gemini review hook in ~/.gemini/config/hooks.json (without --yes — preview)
+revo hook install [--yes]                    agy review hook (agy is disabled) in ~/.gemini/config/hooks.json (without --yes — preview)
 ```
 
 `--hard` asks for an adversarial review (data changes, migrations, money, deletions) where the engine supports it.
@@ -59,7 +95,33 @@ With `--json` the answer is JSON in stdout whatever the outcome; the format is i
 
 `review_rounds` (`revo rounds`) is how many review runs an agent makes per commit before it fixes or writes down the
 remaining findings and commits. revo does not repeat reviews itself: the agent's rules read the number. An example
-rule for Claude Code is in [contrib/claude-code](contrib/claude-code/README.md).
+rule for Claude Code is in [contrib/claude-code](contrib/claude-code/README.md); `revo rule` prints the rule for
+`--auto`.
+
+### Auto mode
+
+The agent commits as soon as a piece of work is done; `revo --auto` then looks at the commits from the last covered
+review up to HEAD and picks the level from git alone (no network):
+
+- **0 — no review**: plain-text notes (`*.md`, `*.txt`, `*.rst`), at most 30 changed lines, 5 deleted, 3 files per
+  commit; no deletions, renames, binaries, mode changes, symlinks, code blocks, front matter or HTML; not agent
+  instructions or a handoff. Unreviewed level-0 commits are a debt: more than 3 commits or 100 lines makes the next
+  run a level 1 review of the whole range.
+- **1 — light**: the first required block with effort medium, one round; up to 80 lines and 3 files in the range.
+- **2 — full**: the whole chain, up to `revo rounds` rounds; adversarial (`--hard`) for deletions, migrations and
+  schemas, auth and payments, CI and deployment, hooks, dependency manifests and lock files, `.revolver.json`.
+- **Secrets** (keys and tokens in added lines, `.env` and key files) stop everything with exit 6.
+
+An agent may raise the level (`--min 1|2`, `--hard`), never lower it. An untrusted `.revolver.json` means at least
+level 2. Thresholds and path patterns are the `auto` section of `chain.json`; a trusted `.revolver.json` can only
+tighten the thresholds and add patterns. `auto.exclude` lists generated paths the Gemini API / Vertex AI reviewer
+gets by name and size only (built in: `*.map`, `*.snap`, `*.min.js`, `*.min.css`); code (by extension or `#!`) and
+the force/min-1 paths are always sent, and the level still counts excluded files. `--auto` hints at files that look
+generated (logs, big non-code text). Every decision goes to a journal in `~/.local/state/revolver/repos/`; only a
+review with exit 0 covers its range. `revo hook pre-push --yes` installs a git hook that refuses a push of commits no
+such review covered, unless they are level 0 within the debt (an existing `pre-push` hook is kept and runs first).
+Commits made before `--auto` was adopted can be accepted as they are: `revo accept <commit>` shows what is accepted
+(commit count, level, secrets) and asks y/N in a terminal; it changes only what the hook counts as covered.
 
 Language of messages and model prompts: English or Russian. `REVO_LANG=en|ru`, then `lang` in `chain.json`, then
 `LC_ALL` / `LC_MESSAGES` / `LANG`, English by default. A review counts with both "No issues found" and
@@ -67,7 +129,7 @@ Language of messages and model prompts: English or Russian. `REVO_LANG=en|ru`, t
 
 ## The chain
 
-The built-in defaults are `codex` → `claude` → `agy`, all with model `default` (no model flag is passed, the CLI uses
+The built-in defaults are `codex` → `claude` → `agy` (off: agy is disabled), all with model `default` (no model flag is passed, the CLI uses
 its own), effort `high`; any failure hands the review to the next block. `revo init` builds the same from the CLIs
 found in `PATH`.
 
@@ -112,7 +174,7 @@ Fields of `~/.config/revolver/chain.json`:
 
 | Field | Meaning |
 |---|---|
-| `chain` | blocks in order: `id` (letters, digits, `._-`), `engine` (`codex`, `claude`, `agy`), `model` (`default` or a name of letters, digits, `._-`), `effort` (codex and claude: low/medium/high/xhigh/max; agy: low/medium/high, appended to the model name), `on`, `role`, `takes_over` |
+| `chain` | blocks in order: `id` (letters, digits, `._-`), `engine` (`codex`, `claude`, `gemini`, `vertex`, `agy` — disabled), `model` (`default` or a name of letters, digits, `._-`; for gemini and vertex `default` is `gemini-3.8-flash`), `effort` (codex and claude: low/medium/high/xhigh/max; gemini and vertex: low/medium/high, the thinking level; agy: low/medium/high, appended to the model name), `on`, `role`, `takes_over` |
 | `limit_max_wait_min` | the longest a recorded account limit keeps an engine out, minutes (30) |
 | `review_rounds` | review runs per commit for the agent's rules (2); one number for the whole chain, a trusted `.revolver.json` may set its own |
 | `missing_review` | a required block without a review while others reviewed: `ask` (the commit waits) or `note` (commit with a note) |
@@ -149,11 +211,12 @@ by hand, but not at the same time as revo; an error in it makes every call exit 
 return to the defaults.
 
 **Per repository:** `.revolver.json` at the repository root, in the `chain.json` format. The reviewed code writes it
-itself and could switch off strong reviewers, so it applies only after `revo trust` in that repository. The path and
-sha256 are remembered in `~/.config/revolver/trusted.json`, and any edit of the file drops trust; `revo untrust`
-drops it explicitly. An untrusted file is reported in stderr; an applied one also in the last output line.
+itself and could switch off strong reviewers, so it applies only after `revo trust` in that repository. `revo trust`
+works only in a terminal: it shows the diff against the last trusted version (kept in `~/.config/revolver/trusted/`)
+and asks y/N. The path and sha256 are remembered in `~/.config/revolver/trusted.json`, and any edit of the file drops
+trust; `revo untrust` drops it explicitly. An untrusted file is reported in stderr; an applied one also in the last output line.
 
-**Gemini review hook.** Without a hook the agy reviewer can read files outside the repository, so an agy block does
+**agy review hook (agy is disabled, kept for old setups).** Without a hook the agy reviewer can read files outside the repository, so an agy block does
 not run until `~/.gemini/config/hooks.json` has an entry with matcher `.*` whose file matches the packaged
 `revolver/hookscripts/agy-review-hook.py` by sha256; a stale copy does not count either. The chain then goes on as
 if Gemini failed. `revo doctor` checks the hook. `revo hook install` shows what it would change; with `--yes` it
@@ -163,12 +226,15 @@ backed up next to it, other entries are left alone). The Claude hook is passed t
 ## Layout
 
 - `revolver/cli.py` — the CLI; `revolver/chain.py` — the revolver and the last line; `revolver/config.py`,
-  `revolver/state.py`; `revolver/engines/` — codex, agy and claude adapters; `revolver/hookscripts/` — read-only hooks
-  for agy and claude.
+  `revolver/state.py`; `revolver/models.py` — model lists fetched by `revo models`; `revolver/auto.py` — levels, secrets and the journal of `--auto`; `revolver/githook.py` — the
+  pre-push hook; `revolver/rule.py` — `revo rule`; `revolver/engines/` — codex, claude, gemini (API), vertex (Vertex AI) and agy (disabled) adapters;
+  `revolver/hookscripts/` — read-only hooks for agy and claude.
 - `contrib/claude-code/` — wiring into Claude Code: an example CLAUDE.md rule and compatibility wrappers.
 - `tests/` — stub CLIs only, no network: `bash tests/test_revo.sh`, `python3 tests/test_json.py`,
   `python3 tests/test_hook.py`, `python3 tests/test_hook_env.py`, `python3 tests/test_hook_claude.py`,
-  `python3 tests/test_codex_profile.py` (Python 3.11+), `python3 tests/test_hook_install.py`.
+  `python3 tests/test_codex_profile.py` (Python 3.11+), `python3 tests/test_hook_install.py`,
+  `python3 tests/test_auto.py`, `python3 tests/test_gemini.py` (a local stub API server),
+  `python3 tests/test_models.py` (`revo models`: stub codex app-server, gcloud and API server).
 - `docs/json.md` — the `--json` format and `revo apply`, for GUIs.
 
 ## License

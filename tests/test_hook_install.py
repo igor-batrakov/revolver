@@ -2,18 +2,25 @@
 """revo doctor and revo hook install: the agy hook registry in a temporary HOME, nothing live.
 The test deletes nothing: every scenario has its own HOME."""
 import hashlib
+import atexit
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+W = tempfile.mkdtemp(prefix="revo-hookinst.")
+# the test directory is removed on exit, even after a failure
+atexit.register(shutil.rmtree, W, True)
+# agy is blocked in the real tree (engines/agy.py): revo doctor checks the agy hook only on an unblocked copy
+ROOT = os.path.join(W, "src")
+subprocess.run(["bash", os.path.join(os.path.dirname(os.path.abspath(__file__)), "unblocked_tree.sh"),
+                os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ROOT], check=True)
 REVO = os.path.join(ROOT, "revo")
 SRC = os.path.join(ROOT, "revolver", "hookscripts", "agy-review-hook.py")
 Q = shlex.quote(SRC)   # in registry commands as install writes them: a checkout path may contain spaces
-W = tempfile.mkdtemp(prefix="revo-hookinst.")
 STUB = os.path.join(W, "stub")
 os.makedirs(STUB)
 for name in ("codex", "agy", "claude"):

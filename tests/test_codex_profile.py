@@ -81,6 +81,7 @@ try:
     dec = json.loads(p.stdout)["hookSpecificOutput"]["permissionDecision"]
 except (ValueError, KeyError):
     dec = f"exit {p.returncode}, output {p.stdout[:100]!r}"
+shutil.rmtree(d, True)
 check(f"hook without the shared parser: {dec}", dec == "deny")
 
 print(f"Codex profile and hook loading: {'all ok' if not fails else f'{fails} fail'}")

@@ -25,7 +25,7 @@ import subprocess
 import tempfile
 import time
 from contextlib import contextmanager, nullcontext
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 
 from .engines import ENGINES, agy
 from .i18n import tr
@@ -44,7 +44,9 @@ DEFAULTS = {
         {"id": "codex", "engine": "codex", "model": "default", "effort": "high", "on": True, "takes_over": "-"},
         {"id": "claude", "engine": "claude", "model": "default", "effort": "high", "on": True,
          "takes_over": "any_fail"},
-        {"id": "agy", "engine": "agy", "model": "default", "effort": "high", "on": True, "takes_over": "any_fail"},
+        # off while agy is blocked (engines/agy.py): a chain without a config does not even try it
+        {"id": "agy", "engine": "agy", "model": "default", "effort": "high", "on": not agy.BLOCKED,
+         "takes_over": "any_fail"},
     ],
     # reviewers in parallel with the main one; not supported yet
     "second": [],
@@ -55,7 +57,38 @@ DEFAULTS = {
     "missing_review": "ask",
 }
 ROUNDS_MAX = 20
-LANGS = ("en", "ru")   # lang in the config: language of messages and model prompts; default from the environment, else en
+# revo --auto: review level rules (docs/SPEC-stage4-auto.md §2). Not part of DEFAULTS: they are not chain settings,
+# and revo ls / apply keep showing and comparing the chain config as before. A path pattern without "/" matches any
+# path component (a directory or the file name), one with "/" the whole path; case-insensitive.
+AUTO_DEFAULTS = {
+    "level0": {"max_lines": 30, "max_deleted": 5, "max_files": 3},
+    "level1": {"max_lines": 80, "max_files": 3},
+    "debt": {"max_commits": 3, "max_lines": 100},
+    # level 0 only for these: plain-text notes
+    "safe": ["*.md", "*.txt", "*.rst"],
+    # never level 0: agent instructions, handoff, git service files
+    "min1": ["AGENTS.md", "CLAUDE.md", "GEMINI.md", "SKILL.md", "HANDOFF*", ".claude", ".codex", ".gemini", ".agents",
+             ".cursor", ".windsurf", "skills", ".gitignore", ".gitattributes"],
+    # level 2 and an adversarial review: data, money, access, deployment, agent hooks, dependencies
+    "force2": ["migrations", "migrate", "alembic", "*.sql", "schema.*", "*.prisma",
+               "auth", "*auth.*", "*_auth*", "*-auth*", "*oauth*", "*payment*", "*billing*",
+               ".github", ".gitlab-ci.yml", ".circleci", "Jenkinsfile", "Dockerfile*", "*.dockerfile",
+               "docker-compose*", "compose.yml", "compose.yaml", "*nginx*", "*.service", "*.timer", "*.socket",
+               "deploy*", "ansible", "terraform", "*.tf", "k8s", "helm",
+               "hooks", ".husky", ".pre-commit-config.yaml", ".claude/settings*.json",
+               "package.json", "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "bun.lock*",
+               "requirements*.txt", "constraints*.txt", "pyproject.toml", "poetry.lock", "uv.lock", "Pipfile",
+               "Pipfile.lock", "setup.py", "setup.cfg", "Cargo.toml", "Cargo.lock", "go.mod", "go.sum", "Gemfile",
+               "Gemfile.lock", "composer.json", "composer.lock", ".gitmodules", ".revolver.json",
+               ".env.example", ".env.sample", ".env.template", ".env.dist"],
+    # not sent to the gemini/vertex reviewer, only named with the size (docs/SPEC-stage5-gemini-api.md §2): generated
+    # noise. Never excluded whatever the pattern: code (by extension or #!) and force2/min1 paths. The level ignores it
+    "exclude": ["*.map", "*.snap", "*.min.js", "*.min.css"],
+}
+AUTO_NUMS = {"level0": ("max_lines", "max_deleted", "max_files"), "level1": ("max_lines", "max_files"),
+             "debt": ("max_commits", "max_lines")}
+AUTO_LISTS = ("safe", "min1", "force2", "exclude")
+LANGS =("en", "ru")   # lang in the config: language of messages and model prompts; default from the environment, else en
 
 
 class ConfigError(Exception):
@@ -80,6 +113,7 @@ class Block:
     on: bool = True
     takes_over: str = "any_fail"
     role: str = "fallback"
+    project: str | None = None   # vertex only: the Google Cloud project billed (docs/json.md)
 
     @property
     def mod(self):
@@ -156,7 +190,26 @@ def check_effort(engine: str, effort: str, block: str | None = None) -> None:
                           block=block, field="effort", value=effort)
 
 
-BLOCK_FIELDS = ("id", "engine", "model", "effort", "on", "takes_over", "role")
+def check_model_efforts(old: list[dict], new: list[dict]) -> None:
+    """On a write: a block whose model or effort changes (or a new one) takes only the efforts of that model
+    (models.efforts_for: the provider's saved list, the engine's table). Not part of validate: a config read stays
+    valid when a provider later drops a level, and an edit of another field does not fail because of it."""
+    from . import models   # models imports config
+    prev = {b["id"]: b for b in old}
+    saved = None
+    for b in new:
+        p = prev.get(b["id"])
+        if p and (p["engine"], p["model"], p["effort"]) == (b["engine"], b["model"], b["effort"]):
+            continue
+        saved = models.load() if saved is None else saved
+        allowed = models.efforts_for(b["engine"], b["model"], saved)
+        if b["effort"] not in allowed:
+            raise ConfigError(tr(f"effort {b['effort']!r} для {b['engine']} {b['model']}: допустимо {'/'.join(allowed)}",
+                                 f"effort {b['effort']!r} for {b['engine']} {b['model']}: allowed {'/'.join(allowed)}"),
+                              "invalid_effort", block=b["id"], field="effort", value=b["effort"])
+
+
+BLOCK_FIELDS = ("id", "engine", "model", "effort", "on", "takes_over", "role", "project")
 
 
 def has_roles(chain: list[dict]) -> bool:
@@ -241,6 +294,18 @@ def validate(data: dict, where: str | None = None) -> dict:
             raise ConfigError(tr(f"{where}: блок {i} — обязательный, takes_over только «-»",
                                  f"{where}: block {i} — required, takes_over must be \"-\""),
                               "invalid_takes_over", block=bid, field="takes_over", value=b.get("takes_over"))
+        if "project" in b:
+            # the project goes into the request URL: an engine without a project, or a value that is not a project
+            # id, is refused (vertex checks the same pattern again before the request)
+            pat = getattr(ENGINES[b["engine"]], "PROJECT_RE", None)
+            if pat is None:
+                raise ConfigError(tr(f"{where}: блок {i} — project только у движка vertex",
+                                     f"{where}: block {i} — project is for the vertex engine only"),
+                                  "invalid_project", block=bid, field="project", value=b["project"])
+            if not isinstance(b["project"], str) or not pat.match(b["project"]):
+                raise ConfigError(tr(f"{where}: блок {i} — project {b['project']!r}: не id проекта Google Cloud",
+                                     f"{where}: block {i} — project {b['project']!r}: not a Google Cloud project id"),
+                                  "invalid_project", block=bid, field="project", value=b["project"])
         if b["id"] in ids:
             raise ConfigError(tr(f"{where}: id {b['id']!r} повторяется", f"{where}: id {b['id']!r} is repeated"), "duplicate_id", block=bid, field="id",
                               value=bid)
@@ -273,7 +338,57 @@ def validate(data: dict, where: str | None = None) -> dict:
         raise ConfigError(tr(f"{where}: missing_review — {' или '.join(MISSING_REVIEW)}",
                              f"{where}: missing_review — {' or '.join(MISSING_REVIEW)}"), "invalid_value",
                           field="missing_review", value=m)
+    if "auto" in data:
+        check_auto(data["auto"], where)
     return data
+
+
+def check_auto(a, where: str) -> None:
+    """The auto section: known keys only, whole numbers, lists of printable patterns."""
+    def bad(msg_ru: str, msg_en: str, field: str, value=None, code: str = "invalid_value"):
+        raise ConfigError(tr(f"{where}: auto.{field} — {msg_ru}", f"{where}: auto.{field} — {msg_en}"), code,
+                          field=f"auto.{field}", value=value)
+    if not isinstance(a, dict):
+        raise ConfigError(tr(f"{where}: auto должен быть объектом", f"{where}: auto must be an object"), "invalid_value",
+                          field="auto")
+    for k, v in a.items():
+        if k in AUTO_NUMS:
+            if not isinstance(v, dict):
+                bad("объект", "an object", k)
+            for f, n in v.items():
+                if f not in AUTO_NUMS[k]:
+                    bad("неизвестное поле", "unknown field", f"{k}.{f}", code="unknown_field")
+                if not isinstance(n, int) or isinstance(n, bool) or not 0 <= n <= 100000:
+                    bad("целое число от 0 до 100000", "an integer from 0 to 100000", f"{k}.{f}", n)
+        elif k in AUTO_LISTS:
+            if not isinstance(v, list) or len(v) > 500:
+                bad("список шаблонов путей (до 500)", "a list of path patterns (up to 500)", k)
+            for s in v:
+                # patterns are printed in reasons: control characters from a repository file could fake the output
+                if not isinstance(s, str) or not s or len(s) > 200 or not s.isprintable():
+                    bad("шаблон — непустая печатная строка до 200 символов",
+                        "a pattern is a non-empty printable string up to 200 characters", k, s)
+        else:
+            bad("неизвестное поле", "unknown field", k, code="unknown_field")
+
+
+def merge_auto(glob: dict | None, repo: dict | None) -> dict:
+    """Effective auto rules: the defaults, the global config over them (it replaces what it sets), then the trusted
+    repository file: its thresholds count only when lower, its patterns are added to the lists (safe ones included —
+    the file is applied only after revo trust, and force2/min1 still win over safe)."""
+    eff = copy.deepcopy(AUTO_DEFAULTS)
+    for k, v in (glob or {}).items():
+        if k in AUTO_NUMS:
+            eff[k].update(v)
+        else:
+            eff[k] = list(v)
+    for k, v in (repo or {}).items():
+        if k in AUTO_NUMS:
+            for f, n in v.items():
+                eff[k][f] = min(eff[k][f], n)
+        else:
+            eff[k] += [p for p in v if p not in eff[k]]
+    return eff
 
 
 def _first(chain: list[dict], engine: str) -> dict | None:
@@ -322,6 +437,8 @@ class Loaded:
     global_data: dict      # the global config over the defaults, from the same file read as data
     rev: str               # its config_rev
     repo_ignored: str | None = None   # .revolver.json exists but is not trusted (revo trust): not applied
+    auto: dict = field(default_factory=dict)   # effective revo --auto rules (merge_auto)
+    repo_sha: str | None = None       # sha256 of the applied .revolver.json (for the revo --auto journal)
 
     @property
     def limit_max_wait(self) -> int:
@@ -366,6 +483,7 @@ def load(env=os.environ, with_repo: bool = True) -> Loaded:
     if raw_repo is not None and not is_trusted(p, raw_repo):
         raw_repo, ignored = None, p
     layer = _parse(raw_repo, p)
+    glob_auto = data.get("auto")
     if layer:
         validate(dict(data, **layer), p)
         data.update(layer)
@@ -377,7 +495,10 @@ def load(env=os.environ, with_repo: bool = True) -> Loaded:
         sources.append(tr("окружение: ", "environment: ") + ", ".join(used))
     validate(data, tr("итоговый конфиг (с переменными окружения)", "final config (with environment variables)"))
     blocks = [Block(**b) for b in chain_json(data["chain"])]
-    return Loaded(data, blocks, sources, chain_from, used, glob, config_rev(raw), ignored)
+    # the auto section is merged rather than replaced by the repository layer: a repository can only tighten it
+    auto = merge_auto(glob_auto, layer.get("auto"))
+    repo_sha = hashlib.sha256(raw_repo).hexdigest() if layer else None
+    return Loaded(data, blocks, sources, chain_from, used, glob, config_rev(raw), ignored, auto, repo_sha)
 
 
 # --- trust in .revolver.json (revo trust, like direnv allow): path and sha256 of the file; any edit drops trust ---
@@ -402,21 +523,52 @@ def is_trusted(p: str, raw: bytes) -> bool:
     return _trusted().get(_trust_key(p)) == hashlib.sha256(raw).hexdigest()
 
 
-def trust(p: str, on: bool = True) -> dict:
-    """Remember (on) or forget trust in .revolver.json. The content checked here is what gets trusted.
-    Returns the file's layer (for display), {} when trust is dropped."""
+def trusted_copy_path(p: str) -> str:
+    """A copy of the last trusted version of .revolver.json: revo trust shows the diff against it."""
+    name = hashlib.sha256(_trust_key(p).encode()).hexdigest()[:32] + ".json"
+    return os.path.join(os.path.dirname(trust_path()), "trusted", name)
+
+
+def trusted_copy(p: str) -> bytes | None:
+    """The last trusted version, None when there is no copy (trusted before copies were kept, or never)."""
+    try:
+        with open(trusted_copy_path(p), "rb") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def read_repo_file(p: str) -> bytes:
+    raw = _read_nofollow(p)
+    if raw is None:
+        raise ConfigError(f"{p}: " + tr("файла нет", "no such file"), "missing_file")
+    return raw
+
+
+def check_layer(p: str, raw: bytes) -> dict:
+    """The repository file's layer, validated over the global config."""
+    layer = _parse(raw, p)
+    validate(dict(_with_global(_read_raw(global_path())), **layer), p)
+    return layer
+
+
+def trust(p: str, on: bool = True, raw: bytes | None = None) -> dict:
+    """Remember (on) or forget trust in .revolver.json. What gets trusted is raw — the content the user was shown
+    (read here when not given). Returns the file's layer (for display), {} when trust is dropped."""
     layer = {}
     if on:
-        raw = _read_nofollow(p)
         if raw is None:
-            raise ConfigError(f"{p}: " + tr("файла нет", "no such file"), "missing_file")
-        layer = _parse(raw, p)
-        validate(dict(_with_global(_read_raw(global_path())), **layer), p)
+            raw = read_repo_file(p)
+        layer = check_layer(p, raw)
     try:
         with _locked():
             data = _trusted()
             if on:
                 data[_trust_key(p)] = hashlib.sha256(raw).hexdigest()
+                # the copy before the record: a trusted file always has its copy for the next diff
+                cp = trusted_copy_path(p)
+                os.makedirs(os.path.dirname(cp), exist_ok=True)
+                write_atomic(cp, raw)
             else:
                 data.pop(_trust_key(p), None)
             write_atomic(trust_path(), (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode())
@@ -428,7 +580,7 @@ def trust(p: str, on: bool = True) -> dict:
 # --- editing the global config: revo apply and on/off/up/down/set/add (docs/json.md) ---
 
 LOCK_WAIT = 3   # s; well below a GUI's process timeout (8 s): the user sees "busy" rather than "timeout"
-EDITABLE = ("on", "model", "effort", "takes_over", "role")
+EDITABLE = ("on", "model", "effort", "takes_over", "role", "project")
 SETTINGS = ("review_rounds", "lang", "missing_review")   # top-level fields that apply edits (settings)
 
 
@@ -461,16 +613,17 @@ def chain_json(chain: list[dict]) -> list[dict]:
 def chain_diff(old: list[dict], new: list[dict]) -> dict:
     prev = {b["id"]: b for b in chain_json(old)}
     cur = chain_json(new)
-    changes = [{"id": b["id"], "field": k, "old": prev[b["id"]].get(k), "new": v}
+    # every field of either side: a removed optional field (project) shows up as new: null, not as no change
+    changes = [{"id": b["id"], "field": k, "old": prev[b["id"]].get(k), "new": b.get(k)}
                for b in cur if b["id"] in prev
-               for k, v in b.items() if prev[b["id"]].get(k) != v]
+               for k in dict.fromkeys([*b, *prev[b["id"]]]) if prev[b["id"]].get(k) != b.get(k)]
     o, n = [b["id"] for b in old], [b["id"] for b in new]
     order = {"old": o, "new": n} if o != n else None
     return {"order": order, "changes": changes, "added": [b for b in cur if b["id"] not in prev],
             "removed": [x for x in o if x not in set(n)]}
 
 
-NEW_BLOCK = ("id", "engine", "model", "effort", "on", "role", "takes_over")
+NEW_BLOCK = ("id", "engine", "model", "effort", "on", "role", "takes_over", "project")
 
 
 def _add(data: dict, blocks) -> None:
@@ -560,6 +713,10 @@ def apply_ops(data: dict, ops: dict) -> None:
             if k not in EDITABLE:
                 raise ConfigError(tr(f"{bid}: поле {k!r} не правится, можно {', '.join(EDITABLE)}", f"{bid}: field {k!r} is not editable, allowed: {', '.join(EDITABLE)}"),
                                   "field_not_editable", block=bid, field=k)
+            if k == "project" and v is None:
+                # null removes the field: the project then comes from REVO_VERTEX_PROJECT or gcloud again
+                by_id[bid].pop("project", None)
+                continue
             if not (isinstance(v, bool) if k == "on" else isinstance(v, str) and v):
                 raise ConfigError(tr(f"{bid}: {k} — {'true или false' if k == 'on' else 'непустая строка'}",
                                      f"{bid}: {k} — {'true or false' if k == 'on' else 'a non-empty string'}"),
@@ -629,6 +786,7 @@ def change_global(mutate, base: str | None, write: bool = True) -> tuple[dict, s
             new = copy.deepcopy(old)
             mutate(new)
             validate(new, tr("новый конфиг", "new config"))
+            check_model_efforts(old["chain"], new["chain"])
             if write and new != old:
                 rev = _write(new)
             diff = chain_diff(old["chain"], new["chain"])

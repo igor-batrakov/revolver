@@ -12,10 +12,11 @@ from datetime import datetime, timedelta
 
 from ..i18n import tr
 from ..target import Target, hard_task
-from .base import DEFAULT_MODEL, Result, capture, git_root, say, tail_bytes
+from .base import DEFAULT_MODEL, DiscoverError, Result, capture, git_root, say, tail_bytes
 
 NAME = "codex"
 DISPLAY = "Codex"
+VENDOR = "Codex"   # the product name for a GUI (revo engines --json); DISPLAY stays in revo's own output lines
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 HARD = True
 MODELS = ("gpt-6.1-sol", "gpt-6-astra")
@@ -197,12 +198,9 @@ def reset_until(reset_at: str, now: float, max_wait: int) -> int:
     return int(until)
 
 
-def available() -> bool | None:
-    """Whether the account limit is lifted, according to the server: `codex app-server` -> initialize ->
-    `account/rateLimits/read`, field `ordinaryUsageAllowed`. One request, no model call, no quota spent. None means
-    unknown (no field, error, timeout); recovery is not inferred from percentages or reset times, as the protocol
-    schema says. Manual limit resets (`account/rateLimitResetCredit/consume`) are never touched: spending them is
-    the user's decision. Only this field is read from the answer — not the account, plan or balance."""
+def _rpc(method: str, params: dict | None = None):
+    """One read-only request to `codex app-server` (initialize, initialized, the request); its `result` object, or
+    None on an error, a timeout or no answer. Only the methods named by the callers below are ever sent."""
     try:
         p = subprocess.Popen(["codex", "app-server", "-c", "mcp_servers={}"], stdin=subprocess.PIPE,
                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
@@ -210,9 +208,10 @@ def available() -> bool | None:
         return None
     end = time.time() + PROBE_TIMEOUT
     buf = b""
+    req = {"id": 2, "method": method, **({"params": params} if params is not None else {})}
     try:
         for msg in ({"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "revolver", "version": "1"}}},
-                    {"method": "initialized"}, {"id": 2, "method": "account/rateLimits/read"}):
+                    {"method": "initialized"}, req):
             p.stdin.write(json.dumps(msg).encode() + b"\n")
         p.stdin.flush()
         while time.time() < end:
@@ -229,14 +228,40 @@ def available() -> bool | None:
                 except ValueError:
                     continue
                 if isinstance(m, dict) and m.get("id") == 2:
-                    v = (m.get("result") or {}).get("ordinaryUsageAllowed")
-                    return v if isinstance(v, bool) else None
+                    r = m.get("result")
+                    return r if isinstance(r, dict) else None
     except OSError:
         pass
     finally:
         p.kill()
         p.wait()
     return None
+
+
+def available() -> bool | None:
+    """Whether the account limit is lifted, according to the server: `codex app-server` -> initialize ->
+    `account/rateLimits/read`, field `ordinaryUsageAllowed`. One request, no model call, no quota spent. None means
+    unknown (no field, error, timeout); recovery is not inferred from percentages or reset times, as the protocol
+    schema says. Manual limit resets (`account/rateLimitResetCredit/consume`) are never touched: spending them is
+    the user's decision. Only this field is read from the answer — not the account, plan or balance."""
+    v = (_rpc("account/rateLimits/read") or {}).get("ordinaryUsageAllowed")
+    return v if isinstance(v, bool) else None
+
+
+def discover() -> list[dict]:
+    """Models the account can pick (`revo models`): `model/list` of `codex app-server`, hidden ones left out, one page
+    of up to 100. Read-only, no model call. Efforts are those of the model that revo also allows (EFFORTS)."""
+    r = _rpc("model/list", {"includeHidden": False, "limit": 100})
+    if r is None or not isinstance(r.get("data"), list):
+        raise DiscoverError("no_answer", tr("codex app-server не ответил на model/list",
+                                            "codex app-server gave no answer to model/list"))
+    out = []
+    for m in r["data"]:
+        if not isinstance(m, dict) or m.get("hidden") is True or not isinstance(m.get("model"), str):
+            continue
+        eff = [e.get("reasoningEffort") for e in m.get("supportedReasoningEfforts") or [] if isinstance(e, dict)]
+        out.append({"id": m["model"], "efforts": [e for e in EFFORTS if e in eff]})
+    return out
 
 
 def run(block, target: Target, ctx) -> Result:

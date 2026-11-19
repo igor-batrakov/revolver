@@ -14,7 +14,20 @@ from ..target import Target
 from .base import DEFAULT_MODEL, REVIEW_FORMAT, Result, capture, head_bytes, reviewer_env, say
 
 NAME = "agy"
+# Antigravity must not be driven by third-party tools on consumer plans (Google's terms; an account was suspended for
+# it). The engine never starts while BLOCKED: no config, wrapper or environment variable turns it back on — only a
+# code change. The tests flip it in a copy of the tree to keep checking the chain logic. Gemini: the gemini engine.
+BLOCKED = True
+
+
+def blocked_message() -> str:
+    return tr("agy отключён: Google запрещает вызывать Antigravity из сторонних программ (ToS) — используйте движок "
+              "gemini (Gemini API)",
+              "agy is disabled: Google forbids driving Antigravity from third-party tools (ToS) — use the gemini "
+              "engine (Gemini API)")
+
 DISPLAY = "Gemini"
+VENDOR = "Gemini"
 EFFORTS = ("low", "medium", "high")
 HARD = False
 MODELS = ("gemini-3.8-flash", "gemini-4-argon")   # for the drop-down (revo engines); any other name is allowed
@@ -92,6 +105,9 @@ def _once(block, target: Target, ctx) -> Result:
 def run(block, target: Target, ctx) -> Result:
     """When the model asks for a command outside the allowed ones, headless agy aborts the whole run without an
     answer ("no output produced … "command" permission"). Command choice is random: one retry with the same model."""
+    if BLOCKED:
+        say(ctx.prefix, f"{model_name(block)}: {blocked_message()}")
+        return Result(ok=False, rc=1, raw=blocked_message(), kind="fail")
     from .. import hooks   # here rather than at the top: hooks -> config -> engines is an import cycle
     st = hooks.status()
     if not st["ok"]:

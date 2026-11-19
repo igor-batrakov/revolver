@@ -1,8 +1,10 @@
 """Sandbox for the revolver/hookscripts/agy-review-hook.py tests: a temporary HOME and a git repository with regular,
 secret and outside files; the hook runs as in agy, a separate process with JSON on stdin.
 PY is the python for the hook: ~/.gemini/config/hooks.json may call it with the system /usr/bin/python3 -I."""
+import atexit
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -13,6 +15,8 @@ HOOK = os.environ.get("REVO_HOOK") or os.path.join(ROOT, "revolver", "hookscript
 PY = sys.argv[1] if len(sys.argv) > 1 else "/usr/bin/python3"
 
 W = os.path.realpath(tempfile.mkdtemp(prefix="revo-hook-"))
+# the test directory is removed on exit, even after a failure
+atexit.register(shutil.rmtree, W, True)
 HOME = os.path.join(W, "home")
 REPO = os.path.join(W, "repo")
 OUT = os.path.join(W, "outside")

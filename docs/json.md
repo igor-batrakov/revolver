@@ -13,9 +13,9 @@ The contract for GUIs and scripts. A client never reads or writes Revolver's fil
 - Times are epoch seconds only (integers). The client formats them.
 - JSON goes to stdout whatever the outcome, non-zero exit codes included. A human-readable error line is repeated in
   stderr.
-- JSON comes from `version`, `ls`, `status`, `engines`, `dry`, `doctor`, `apply` and the review. The other commands
-  (`on/off/up/down/set/add`, `reset`, `trust`, `hook`, `help`) answer `--json` with a `usage` error right away and
-  do nothing.
+- JSON comes from `version`, `ls`, `status`, `engines`, `models`, `dry`, `doctor`, `apply`, `level`, the review and
+  `revo --auto`. The other commands (`on/off/up/down/set/add`, `reset`, `trust`, `hook`, `rule`, `pre-push`, `accept`,
+  `help`) answer `--json` with a `usage` error right away and do nothing.
 - `version`, `ls`, `status`, `engines` and `apply` use no network and run no engine CLIs. They take tens of
   milliseconds plus the Python start-up.
 - A GUI runs revo with cwd `/`. A project's `.revolver.json` is then not visible, and the GUI edits only the global
@@ -31,7 +31,8 @@ The contract for GUIs and scripts. A client never reads or writes Revolver's fil
 | 5 | `busy`: the config lock was not taken within 3 s (well below a typical GUI process timeout of 8 s). "Busy, retry" |
 
 A review has its own codes: 0 — a review for every required block, 3 — some of them (incomplete), 1 — none,
-2 — a launch error; for `agy-review` 3 means the Gemini review was skipped. See the README.
+2 — a launch error; for `agy-review` 3 means the Gemini review was skipped. `revo --auto` and `revo level` add 6 —
+a secret in the commits (no review is run). See the README.
 
 ### Error
 
@@ -65,15 +66,21 @@ arguments to `ls`, `status`, `engines`, `version`, `doctor` give `usage`. An une
 | `invalid_model` | the model name does not match `model_pattern` |
 | `invalid_takes_over` | `takes_over` is not one of `-`, `limit`, `any_fail`, or a required block has one other than `-` |
 | `invalid_role` | `role` is not `required` or `fallback` |
-| `unknown_engine` | the engine is not one of `codex`, `agy`, `claude` |
+| `invalid_project` | `project` on a block whose engine takes none, or not a Google Cloud project id |
+| `unknown_engine` | the engine is not one of `codex`, `agy`, `claude`, `gemini`, `vertex` |
 | `duplicate_id` | a repeated `id` |
 | `unsupported_second` | a non-empty `second` (extra reviewers are not supported yet) |
 | `invalid_id` | a block `id` with characters other than letters, digits and `._-` |
 | `missing_file`, `symlink` | `revo trust`: no `.revolver.json`; the file is a symlink (never trusted or applied) |
+| `needs_tty` | `revo trust` / `revo accept` without a terminal: the user decides, shown the change |
+| `shallow` | `revo accept` in a shallow clone: the accepted history would grow after `git fetch --unshallow` |
+| `no_commits`, `git_error` | `revo --auto` / `level`: the repository has no commits; a git call failed |
+| `hook_conflict` | `revo hook pre-push`: another `pre-push` and `pre-push.revo-prev` both exist |
 | `registry_invalid` | `revo hook install`: `~/.gemini/config/hooks.json` cannot be parsed and is not rewritten |
 | `hook_install_failed` | the hook was written, but the check after writing failed |
 | `registry_changed` | exit 4: `hooks.json` changed during `revo hook install`; someone else's edit was not overwritten, retry |
 | `not_git`, `no_enabled_blocks`, `no_required_blocks` | review only: not a git repository; no enabled blocks; no enabled required block (`apply` allows such a chain, `doctor` reports it) |
+| `agy_disabled` | exit 1: the `agy-review` wrapper (`REVO_AS=agy-review`) — agy is disabled and never started (README) |
 | `config_exists`, `cli_missing` | `revo init`: a config already exists; no reviewer CLI in `PATH` |
 | `internal` | an unexpected revo crash (a bug in revo itself); the traceback is in stderr |
 | `io_error` | the config file cannot be read or written |
@@ -103,6 +110,9 @@ Everything in the answer comes from one read of `chain.json`. With a concurrent 
   roles); the client shows these roles, and the first `apply` that sets a role writes them all into the file. A
   client that saves the chain sends `role` for every block. Block fields the client does not know are shown as they
   are and never sent back.
+- `project` (only on a `vertex` block, only when set): the Google Cloud project the review is sent to and billed
+  to. Without it the project comes from `REVO_VERTEX_PROJECT`, then from `gcloud config get-value project`, so it
+  follows whatever gcloud is switched to; a set `project` does not.
 - `config_rev` is the sha256 of the `chain.json` content, or `"defaults"` without the file. It goes to `apply` as
   `base`.
 - `source` is where the effective chain comes from: `defaults`, `global`, `repo` (`.revolver.json`, its path in
@@ -141,19 +151,72 @@ contains CLI output (`tests/test_revo.sh` 45). `seen_at` is `null` for `legacy`.
 ```json
 {"schema": 2, "ok": true, "takes_over": ["-", "limit", "any_fail"], "roles": ["required", "fallback"],
  "takes_over_by_role": {"required": ["-"], "fallback": ["limit", "any_fail"]}, "missing_review": ["ask", "note"],
- "engines": [{"name": "codex", "display": "Codex", "efforts": ["low", "medium", "high", "xhigh", "max"],
-              "models": ["default", "gpt-6.1-sol", "gpt-6-astra"], "custom_model": true,
+ "engines": [{"name": "codex", "display": "Codex", "vendor": "Codex",
+              "efforts": ["low", "medium", "high", "xhigh", "max"],
+              "models": ["default", "gpt-6.1-sol", "gpt-6-astra", "gpt-6.1-terra"], "discovered": ["gpt-6.1-terra"],
+              "model_efforts": {"gpt-6.1-sol": ["low", "medium", "high", "xhigh", "max"], "…": ["…"]},
+              "models_fetched_at": 1794681672, "custom_model": true,
               "model_pattern": "^[A-Za-z0-9._-]+$", "hard": true,
               "installed": true, "path": "/opt/homebrew/bin/codex"}, "…"]}
 ```
 
+- `vendor` is the product name to show (`Claude Code`, `Codex`, `Gemini`); `display` is the name in revo's own
+  output lines and may differ (`Claude`, `Gemini Vertex`).
 - `models` are known models for a drop-down; the first one is `default`: no model flag is passed and the CLI uses
-  its own. With `custom_model` true, any name matching `model_pattern` may be entered.
+  its own. With `custom_model` true, any name matching `model_pattern` may be entered. The built-in models come
+  first, then those found by `revo models` and not built in: they are also listed in `discovered` (the provider
+  offers them, revo has not reviewed with them yet). Once a non-empty list is fetched, a built-in model missing from
+  it is left out of `models`. `model_efforts` has the efforts of each model, already narrowed to `efforts` and never
+  empty (a model left with none is not listed there): from the
+  provider for `codex` (`model/list`), from revo's own table for `gemini` and `vertex` (the API does not list
+  thinking levels; given for built-in models before the first fetch too, and for `default`: the model these
+  engines send for it). A model missing from `model_efforts` (one typed in by hand) takes `default_efforts`: `efforts`
+  for `codex` and `claude`, `low/medium/high` for `gemini` and `vertex`. `efforts` is every effort the engine takes
+  for some model. `unavailable` lists the models of the chain's blocks of this engine that the fetched list lacks
+  (`[]` before the first fetch and for `claude`, whose list is built in; for `vertex` only blocks whose own
+  `project` is the one the list was fetched for count: a block without one would need gcloud to tell): a review with them is likely to fail; a client marks them rather than replacing them. `models_fetched_at` is when
+  `revo models` last fetched this engine's list, `null` if never.
+- A write (`apply`, `set`, `add`) checks the effort of every block whose model or effort it changes (or that it
+  adds) against exactly what a client sees here (`model_efforts[model]`, else `default_efforts`): otherwise
+  `invalid_effort` with `block`, `field: "effort"`. Untouched
+  blocks are not checked again, so an edit of another field never fails because a provider dropped a level. The `claude` list is built in and includes the
+  aliases `fable`, `opus`, `sonnet`, `haiku`: Claude Code resolves them to the latest model of the family.
 - For `agy` the effort is appended to the model name (`gemini-3.8-flash` + `high`); `chain` stores the model
   without it.
 - `installed` and `path` come from looking for the CLI file (it is not run): the absolute `PATH` entries, then
-  `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin`.
+  `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin`. `gemini` (the Gemini API) has no CLI: `installed` means an
+  API key is found (`GEMINI_API_KEY` or the macOS keychain, read without the network), `path` is always null.
+  `vertex` (Gemini on Vertex AI) has no CLI of its own either: `installed` means `gcloud` is in `PATH` (not run),
+  `path` is null.
 - `hard`: the engine has an adversarial mode (`--hard`).
+- `block_fields`: extra block fields the engine takes (`["project"]` for `vertex`, `[]` otherwise). An engine with
+  `project` also has `project_pattern` (what a typed id must match) and `projects`: `[{"id", "name"}]`, the active
+  projects of the gcloud account as `revo models` last saved them (`[]` before that) — for a picker.
+
+## `revo models [--refresh] --json`
+
+Fetches the model lists from the providers and saves them for `engines` (`~/.local/state/revolver/models.json`).
+Without `--refresh` only the lists older than a day (or never fetched, or for `vertex` fetched for another project
+than a review would go to now: the block's, `REVO_VERTEX_PROJECT`, gcloud's) are fetched; a GUI may call it when its model
+picker opens. It goes to the network and runs the engine CLI, so it can take tens of seconds.
+
+```json
+{"schema": 2, "ok": true,
+ "engines": {"codex": {"status": "refreshed", "error": null, "fetched_at": 1794681672,
+                       "models": ["gpt-6.1-sol", "gpt-6.1-terra"], "discovered": ["gpt-6.1-terra"]},
+             "gemini": {"status": "skipped", "fetched_at": null, "models": [], "discovered": [],
+                        "error": {"code": "not_ready", "message": "no Gemini API key: …"}}}}
+```
+
+- `status`: `refreshed`, `fresh` (younger than a day, not fetched), `failed` (the saved list is kept; `error.code`
+  is `no_answer`, `network`, `bad_answer` or `http_<status>`), `skipped` (`not_ready`: no CLI in `PATH`, no key,
+  no gcloud). Exit code 0 in all these cases; `usage` for unknown arguments.
+- Sources, none of which calls a model or is billed: `codex` — `model/list` of `codex app-server` (hidden models
+  left out); `vertex` — the Google model catalog, text models only, each kept only if `countTokens` answers at
+  `global`; `gemini` — `GET /models` with the key in the header, models with `generateContent`. `claude` has no
+  list to ask (built in, see above); `agy` is never run.
+- `vertex` asks in the `project` of the chain's vertex block (an enabled one first), otherwise in the default project
+  (see `ls`). Its entry also has `projects` (as in `engines`), from `gcloud projects list`.
 
 ## `revo apply [--check]`
 
@@ -174,7 +237,9 @@ Operations on stdin rather than a whole chain:
   `takes_over` optional (defaults: on, fallback, `any_fail`). The client picks a free `id` (letters, digits, `._-`);
   revo checks it like any block (`duplicate_id`, `invalid_id`, …).
 - `order` is a permutation of the `id`s after `remove` and `add`.
-- `set` edits only `on` (bool), `model`, `effort`, `takes_over` and `role` (non-empty strings). A `role` change
+- `set` edits only `on` (bool), `model`, `effort`, `takes_over`, `role` and `project` (non-empty strings;
+  `"project": null` removes the field). `project` is allowed on a `vertex` block only and must match
+  `project_pattern` from `engines` (`invalid_project` otherwise); `add` takes it too. A `role` change
   without `takes_over` gets the fitting one: `-` for `required`; a block that was required becomes a fallback with
   `any_fail`.
 - `add`, `remove` and a `set` of a `role` first write every block's role into the file (in a chain without role
@@ -222,8 +287,11 @@ if another session edited the config in between, the result is exit 4, not an ed
 ```
 
 `ok` means the command ran. Whether the chain is ready is in `healthy`, with exit code 0 or 1. Checks: `config`,
-`trust` (a note only), `cli:<engine>` for enabled engines, `hook:agy` (`hook_missing`, `hook_stale`,
-`registry_invalid`, `hook_source_missing`), `hook:claude`. Extra rows `hook:agy:<entry>` with `ok: true` point at
+`trust` (a note only), `cli:<engine>` for enabled engines with a CLI, `key:gemini` for an enabled gemini engine
+(`key_missing`; the detail says where the key comes from, never the key), `auth:vertex` for an enabled vertex engine
+(`auth_missing`: no `gcloud` in `PATH`; gcloud is not run), `hook:agy` (`hook_missing`, `hook_stale`,
+`registry_invalid`, `hook_source_missing`), `hook:claude`, `model:<id>` for an enabled block whose model the
+provider's saved list lacks (`model_unavailable`, from the file `revo models` saved, offline). Extra rows `hook:agy:<entry>` with `ok: true` point at
 stale registry entries that can be removed.
 
 ## Other `--json`
@@ -235,4 +303,18 @@ stale registry entries that can be removed.
   `log` are the first review (with one required block, the only one); top-level `attempts` are all of them. A launch
   error gives an error object as above.
 - `revo dry --json` is the plan: `target`, `steps` (`id`, `engine`, `model`, `effort`, `role`, `when`, `argv`,
-  `limit_until`).
+  `limit_until`). For `gemini` and `vertex` `argv` is the request, `["POST", "<URL>"]` (no key or token in it).
+- `revo level --json` is the assessment: `ok` (false with secrets), `exit` (0, or 6 with secrets), `label`, `level`
+  (0–2), `hard`, `base` (null — from the root), `head`, `base_source` (`journal`, `upstream`, `parent`, `root`,
+  `arg`), `commits` (oldest first), `lines`, `files`, `reasons` (`level`, `code`, `text`, `path`, `hard`), `debt`
+  (level 0 only: `commits`, `lines`, `max_commits`, `max_lines`; otherwise null), `secrets` (`commit`, `path`,
+  `line`, `kind` — never the value), `repo_config` (`none`, `trusted`, `untrusted`), `generated` (files that look
+  generated — a log or a big non-code text file not covered by `auto.exclude`: `path`, `lines` added; a hint only,
+  the level does not depend on it). Reason codes: `merge`,
+  `deleted`, `renamed`, `binary`, `submodule`, `symlink`, `mode`, `force_path`, `min_path`, `not_safe`,
+  `unparsed_path`, `long_line`, `code_block`, `frontmatter`, `html`, `size0`, `deleted_lines`, `files0`, `debt`,
+  `size1`, `untrusted_config`, `requested`, `requested_hard`.
+- `revo --auto --json`: with a review, the run object above plus `auto` (the assessment) — and `head_moved: true`
+  with `ok: false`, `exit: 1` when the assessed HEAD left HEAD's history during the review (a branch switch, a
+  rebase — it covers nothing; commits on top of it do not count as a move); otherwise `ok`, `exit`,
+  `label`, `auto` and `status`: `skipped` (level 0, no review), `nothing` (no new commits), `secret` (exit 6).

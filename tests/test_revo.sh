@@ -2,8 +2,13 @@
 # revo test: the scenarios of the replaced scripts (1–8, through the codex-review and agy-review wrappers) and new
 # ones (9–). Stub codex/agy/claude in PATH, substituted HOME and XDG paths, a temporary git repository.
 set -u
-ROOT=$(cd "$(dirname "$0")/.." && pwd)
+SRC=$(cd "$(dirname "$0")/.." && pwd)
 W=$(mktemp -d "${TMPDIR:-/tmp}/revo-test.XXXXXX")
+# the test directory is removed on exit, even after a failure
+trap 'rm -rf "$W"' EXIT
+# agy is blocked in the real tree (engines/agy.py): the scenarios run on an unblocked copy, scenario 52 on $SRC
+ROOT="$W/src"
+bash "$SRC/tests/unblocked_tree.sh" "$SRC" "$ROOT" || exit 1
 # review logs (codex-review-<pid>-….log) go to the test directory, not the shared $TMPDIR; a trailing slash as on macOS
 mkdir -p "$W/tmp"; export TMPDIR="$W/tmp/"
 mkdir -p "$W/home/.claude/bin" "$W/home/.claude/state" "$W/stub" "$W/repo" "$W/xdg/config" "$W/xdg/state"
@@ -103,6 +108,8 @@ setm() { echo "$1" > "$W/codex.mode"; echo "$2" > "$W/agy.mode"; echo "$3" > "$W
 clear_state() { mkdir -p "$(dirname "$ST")"; : > "$ST"; : > "$LEGACY_ST"; }
 r() { OUT=$(cd "$W/repo" && "$B/codex-review" "$@" 2>&1); RC=$?; }
 rv() { OUT=$(cd "$W/repo" && "$B/revo" "$@" 2>&1); RC=$?; }
+# revo trust asks y/N in a terminal: a pseudo-terminal answers (the first argument)
+rvt() { local a=$1; shift; OUT=$(cd "$W/repo" && python3 "$ROOT/tests/tty_run.py" "$a" "$B/revo" "$@" 2>&1); RC=$?; }
 rvo() { OUT=$(cd "$W/repo" && "$B/revo" "$@" 2>/dev/null); RC=$?; }
 codex_until() { python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["codex"]["until"])' "$ST" 2>/dev/null; }
 last() { tail -1 <<<"$OUT"; }
@@ -220,7 +227,15 @@ printf '%s\n' '{"chain": [{"id": "only", "engine": "claude", "model": "claude-a"
 setm ok ok ok; r
 ok "16 an untrusted .revolver.json is not applied, stderr says so" '[ $RC -eq 0 ] && grep -q "^codex" "$LOG" && ! grep -q "^claude" "$LOG" && grep -q "revolver.json не доверен" <<<"$OUT"'
 rv trust
+ok "16 revo trust without a terminal: refused, nothing trusted" '[ $RC -eq 2 ] && grep -q "только в терминале" <<<"$OUT"'
+rvt n trust
+ok "16 revo trust answered n: exit 1, the whole file shown (no trusted copy yet)" '[ $RC -eq 1 ] && grep -q "не доверено" <<<"$OUT" && grep -q "копии нет" <<<"$OUT" && grep -q "^+ .*claude-a" <<<"$OUT"'
+setm ok ok ok; r
+ok "16 after n the file is still not applied" '[ $RC -eq 0 ] && grep -q "^codex" "$LOG"'
+rvt y trust
 ok "16 revo trust shows the file's chain" '[ $RC -eq 0 ] && grep -q "доверено: .*/.revolver.json" <<<"$OUT" && grep -q "1. only: claude claude-a effort low" <<<"$OUT"'
+rv trust
+ok "16 trusting an unchanged trusted file needs no terminal" '[ $RC -eq 0 ] && grep -q "уже доверен" <<<"$OUT"'
 setm ok ok ok; r
 ok "16 chain from .revolver.json" '[ $RC -eq 0 ] && ! grep -q "^codex" "$LOG" && grep -q "^claude .*--model claude-a --effort low" "$LOG"'
 ok "16 the repository chain shows in the last line" 'grep -q "; цепочка из .revolver.json репозитория\]$" <<<"$(last)"'
@@ -228,6 +243,8 @@ ok "16 the repository chain shows in the last line" 'grep -q "; цепочка �
 printf '%s\n' '{"chain": [{"id": "only", "engine": "claude", "model": "claude-z", "effort": "low", "on": true, "takes_over": "-"}]}' > "$W/repo/.revolver.json"
 setm ok ok ok; r
 ok "16 editing the file drops trust" '[ $RC -eq 0 ] && grep -q "^codex" "$LOG" && ! grep -q "claude-z" "$LOG"'
+rvt n trust
+ok "16 trust after an edit shows the diff against the trusted copy" '[ $RC -eq 1 ] && grep -q "^-.*claude-a" <<<"$OUT" && grep -q "^+.*claude-z" <<<"$OUT"'
 printf '%s\n' '{"chain": [{"id": "x", "engine": "codex", "model": "m\" sandbox_mode=\"danger", "effort": "high"}]}' > "$W/repo/.revolver.json"
 rv trust
 ok "16 trust of a bad file (model name with special characters): exit 2" '[ $RC -eq 2 ] && grep -q "имя модели" <<<"$OUT"'
@@ -456,7 +473,7 @@ ok "47 hook in place: agy called again" '[ $RC -eq 0 ] && grep -q "^agy" "$LOG"'
 # 48. .revolver.json as a symlink is neither applied nor trusted, even when its target is trusted
 mkdir -p "$W/other"; git -C "$W/other" init -q
 printf '%s\n' '{"chain": [{"id": "only", "engine": "claude", "model": "claude-a", "effort": "low", "on": true, "takes_over": "-"}]}' > "$W/other/.revolver.json"
-(cd "$W/other" && "$B/revo" trust >/dev/null)
+(cd "$W/other" && python3 "$ROOT/tests/tty_run.py" y "$B/revo" trust >/dev/null)
 ln -sf "$W/other/.revolver.json" "$W/repo/.revolver.json"
 setm ok ok ok; clear_state; r
 ok "48 a symlink to a trusted file of another repository: not applied" '[ $RC -eq 0 ] && grep -q "^codex" "$LOG" && ! grep -q "^claude" "$LOG"'
@@ -569,6 +586,20 @@ cat > "$CFG" <<EOF
 EOF
 setm ok ok ok; clear_state; rv
 ok "51 no enabled required block: exit 2, nobody called" '[ $RC -eq 2 ] && grep -q "нет включённого обязательного" <<<"$OUT" && [ ! -s "$LOG" ]'
+legacy_cfg; clear_state
+
+# 52. the real tree (agy BLOCKED): an enabled agy block, the agy-review wrapper and AGY_* never start agy
+setm limit ok ok; clear_state
+OUT=$(cd "$W/repo" && "$SRC/revo" 2>&1); RC=$?
+ok "52 chain with agy on: agy not called, Fable covers the Codex limit" '[ $RC -eq 0 ] && ! grep -q "^agy" "$LOG" && grep -q "agy отключён" <<<"$OUT" && grep -q "ревью сделал claude-fable-5-1" <<<"$(last)"'
+setm ok ok ok
+OUT=$(cd "$W/repo" && AGY_MODEL=gemini-4-argon-high REVO_AS=agy-review "$SRC/revo" HEAD 2>&1); RC=$?
+ok "52 agy-review: exit 1, agy not called" '[ $RC -eq 1 ] && [ ! -s "$LOG" ] && grep -q "agy отключён" <<<"$OUT"'
+OUT=$(cd "$W/repo" && REVO_AS=agy-review "$SRC/revo" --json 2>/dev/null); RC=$?
+ok "52 agy-review --json: exit 1, error agy_disabled in stdout" '[ $RC -eq 1 ] && [ ! -s "$LOG" ] && python3 -c "import json,sys; d=json.load(sys.stdin); sys.exit(0 if d[\"ok\"] is False and d[\"error\"][\"code\"] == \"agy_disabled\" else 1)" <<<"$OUT"'
+setm ok ok ok; rm -f "$CFG"
+OUT=$(cd "$W/repo" && "$SRC/revo" dry 2>&1); RC=$?
+ok "52 built-in defaults: the agy block is off" '[ $RC -eq 0 ] && ! grep -q "^[0-9]*\. agy:" <<<"$OUT"'
 legacy_cfg; clear_state
 
 echo "total: $PASS ok, $FAIL fail (test directory: $W)"

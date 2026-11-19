@@ -12,9 +12,14 @@ from .base import DEFAULT_MODEL, REVIEW_FORMAT, Result, capture, git_root, head_
 
 NAME = "claude"
 DISPLAY = "Claude"
+VENDOR = "Claude Code"
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 HARD = True
-MODELS = ("claude-fable-5-1", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5")
+# Claude Code has no model list to ask without reading its token (revo reads no secrets), so the list is built in.
+# The aliases (fable, opus, sonnet, haiku) are resolved by Claude Code to the latest model of that family: they follow
+# new releases without a revo update (checked 14.11.2026: `--model fable` answered as claude-fable-5-2).
+MODELS = ("claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-1",
+          "fable", "opus", "sonnet", "haiku")
 
 ALLOWED = ("Read Glob Bash(git diff:*) Bash(git show:*) Bash(git log:*) Bash(git status:*) Bash(git blame:*) "
            "Bash(git grep:*) Bash(rg:*)")

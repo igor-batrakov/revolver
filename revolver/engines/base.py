@@ -15,6 +15,15 @@ NO_ISSUES = re.compile(r"Замечаний нет|No issues found")
 REVIEW_FORMAT = re.compile(r"Замечаний нет|No issues found|^[ \t*#>-]*1[.)]", re.M)
 
 
+class DiscoverError(Exception):
+    """An engine's model list could not be fetched (`revo models`). `code` is machine-readable; the message never holds
+    a key, a token or the provider's answer text."""
+
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+
+
 @dataclass
 class Result:
     ok: bool
@@ -26,6 +35,7 @@ class Result:
     until: int | None = None  # until when the engine is limited (only when the CLI said so)
     reset_at: str = ""       # reset time as the CLI wrote it
     notes: list[str] = field(default_factory=list)
+    too_big: bool = False    # kind=fail, but the change is over the engine's size limit: limit fallbacks take it over
 
 
 def capture(argv: list[str], env: dict | None = None, stdin_null: bool = True,

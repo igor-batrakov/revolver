@@ -20,6 +20,9 @@ class Ctx:
     limit_max_wait: int    # seconds
     # several required blocks in parallel: log file names carry the block id (two blocks may share a model)
     tag_logs: bool = False
+    # gemini/vertex context: paths not sent (auto.exclude) and paths never excluded (force2 + min1)
+    exclude: tuple = ()
+    keep: tuple = ()
 
 
 @dataclass
@@ -47,7 +50,9 @@ class Cover:
     def add(self, a: Attempt) -> None:
         self.attempts.append(a)
         self.ok = a.outcome == "ok"
-        self.limit_seen = self.limit_seen or a.outcome in ("limit", "skipped-limit")
+        # a change over an engine's size limit counts as a limit: fallbacks that read the repository can review it
+        self.limit_seen = (self.limit_seen or a.outcome in ("limit", "skipped-limit")
+                           or bool(a.result and a.result.too_big))
 
 
 @dataclass

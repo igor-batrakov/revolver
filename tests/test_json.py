@@ -3,16 +3,23 @@
 Temporary HOME and XDG paths; revo runs from "/", as a GUI calls it. No network or engine CLIs needed."""
 import fcntl
 import hashlib
+import atexit
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
 import time
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-REVO = os.path.join(ROOT, "revo")
 W = tempfile.mkdtemp(prefix="revo-json.")
+# the test directory is removed on exit, even after a failure
+atexit.register(shutil.rmtree, W, True)
+# agy is blocked in the real tree (engines/agy.py); the scenarios with an agy block run on an unblocked copy
+ROOT = os.path.join(W, "src")
+subprocess.run(["bash", os.path.join(os.path.dirname(os.path.abspath(__file__)), "unblocked_tree.sh"),
+                os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ROOT], check=True)
+REVO = os.path.join(ROOT, "revo")
 ENV = {k: v for k, v in os.environ.items() if not k.startswith(("CODEX_", "AGY_", "REVO_"))}
 ENV.update(HOME=os.path.join(W, "home"), XDG_CONFIG_HOME=os.path.join(W, "cfg"), XDG_STATE_HOME=os.path.join(W, "st"),
            REVO_LANG="ru")   # text checks are in Russian whatever the locale; en is scenario 17
@@ -253,8 +260,10 @@ for name, where in (("codex", stub), ("agy", W)):
     os.chmod(p, 0o755)
 rc, d, _ = revo("engines", "--json", env=dict(ENV, PATH=f".::{stub}:/usr/bin:/bin"), cwd=W)
 eng = {e["name"]: e for e in (d or {}).get("engines", [])}
-ok("13 engines: three engines, effort per engine, takes_over",
-   rc == 0 and list(eng) == ["codex", "agy", "claude"] and eng["agy"]["efforts"] == ["low", "medium", "high"]
+ok("13 engines: five engines, effort per engine, takes_over",
+   rc == 0 and list(eng) == ["codex", "agy", "claude", "gemini", "vertex"]
+   and eng["agy"]["efforts"] == ["low", "medium", "high"] and eng["gemini"]["path"] is None
+   and eng["vertex"]["path"] is None
    and "max" in eng["codex"]["efforts"] and d["takes_over"] == ["-", "limit", "any_fail"]
    and eng["codex"]["models"] and eng["claude"]["custom_model"] is True, d)
 ok("13 engines: codex found in PATH", eng["codex"]["installed"] is True and eng["codex"]["path"] ==
@@ -281,7 +290,9 @@ rc, d, _ = revo("ls", "--json", cwd=repo)
 ok("15 untrusted .revolver.json: repo_ignored, effective = chain",
    rc == 0 and d["source"] == "defaults" and d["repo_path"] is None and d["effective"] == d["chain"]
    and d["repo_ignored"] == os.path.join(os.path.realpath(repo), ".revolver.json"), d)
-revo("trust", cwd=repo)
+# revo trust asks in a terminal: tests/tty_run.py answers y
+subprocess.run([sys.executable, os.path.join(ROOT, "tests", "tty_run.py"), "y", REVO, "trust"], cwd=repo, env=ENV,
+               capture_output=True)
 rc, d, _ = revo("ls", "--json", cwd=repo)
 ok("15 sol: in chain a limited codex, in effective claude without a limit",
    rc == 0 and d["source"] == "repo" and d["repo_path"] == os.path.join(os.path.realpath(repo), ".revolver.json")
@@ -484,6 +495,52 @@ ok("18 engines: roles, takes_over by role, missing_review values",
    d["roles"] == ["required", "fallback"]
    and d["takes_over_by_role"] == {"required": ["-"], "fallback": ["limit", "any_fail"]}
    and d["missing_review"] == ["ask", "note"], d)
+reset_files()
+
+# 19. project: a vertex block's Google Cloud project, pinned in the chain
+os.makedirs(os.path.dirname(CFG), exist_ok=True)
+with open(CFG, "w") as f:
+    json.dump({"chain": [{"id": "codex", "engine": "codex", "model": "m", "effort": "high", "role": "required",
+                          "takes_over": "-"},
+                         {"id": "vx", "engine": "vertex", "model": "gemini-4-hydrogen", "effort": "high",
+                          "takes_over": "limit"}]}, f)
+rc, d, _ = apply({"schema": 2, "base": rev(), "set": {"vx": {"project": "my-project-123"}}})
+ok("19 apply set project on vertex: written, shown in ls --json",
+   rc == 0 and json.load(open(CFG))["chain"][1]["project"] == "my-project-123"
+   and revo("ls", "--json")[1]["chain"][1]["project"] == "my-project-123", d)
+for name, ops, code in (
+        ("project on a non-vertex block", {"set": {"codex": {"project": "my-project-123"}}}, "invalid_project"),
+        ("project that is not a project id", {"set": {"vx": {"project": "evil.example.com/x"}}}, "invalid_project"),
+        ("project upper case", {"set": {"vx": {"project": "My-Project"}}}, "invalid_project"),
+        ("project empty", {"set": {"vx": {"project": ""}}}, "invalid_value")):
+    before = raw_cfg()
+    rc, d, _ = apply(dict(ops, schema=2, base=rev()))
+    ok(f"19 {name}: {code}, the file untouched", rc == 2 and d["error"]["code"] == code and raw_cfg() == before, d)
+rc, d, _ = apply({"schema": 2, "base": rev(), "add": [{"id": "vx2", "engine": "vertex", "model": "m",
+                                                       "effort": "low", "project": "other-proj-1"}]})
+ok("19 add a vertex block with a project", rc == 0 and json.load(open(CFG))["chain"][2]["project"] == "other-proj-1", d)
+before = raw_cfg()
+rc, d, _ = apply({"schema": 2, "base": rev(), "set": {"vx": {"project": None}}}, "--check")
+ok("19 apply --check project null: the removal is in diff.changes (new null), the file untouched",
+   rc == 0 and {"id": "vx", "field": "project", "old": "my-project-123", "new": None} in d["diff"]["changes"]
+   and raw_cfg() == before, d)
+rc, d, _ = apply({"schema": 2, "base": rev(), "set": {"vx": {"project": None}}})
+ok("19 apply project null removes the field", rc == 0 and "project" not in json.load(open(CFG))["chain"][1], d)
+p = subprocess.run([REVO, "set", "2", "project=pinned-proj-9"], capture_output=True, text=True, env=ENV, cwd="/")
+ok("19 revo set N project=…: written, echoed", p.returncode == 0
+   and json.load(open(CFG))["chain"][1]["project"] == "pinned-proj-9" and "pinned-proj-9" in p.stdout, p.stdout + p.stderr)
+p = subprocess.run([REVO, "ls"], capture_output=True, text=True, env=ENV, cwd="/")
+ok("19 revo ls names the pinned project", "vx: проект Google Cloud pinned-proj-9" in p.stdout, p.stdout)
+p = subprocess.run([REVO, "dry", "HEAD"], capture_output=True, text=True, env=ENV, cwd=ROOT)
+ok("19 revo dry names the pinned project", "проект pinned-proj-9" in p.stdout, p.stdout + p.stderr)
+p = subprocess.run([REVO, "set", "2", "project=-"], capture_output=True, text=True, env=ENV, cwd="/")
+ok("19 revo set N project=- removes the field", p.returncode == 0 and "project" not in json.load(open(CFG))["chain"][1],
+   p.stdout + p.stderr)
+rc, d, _ = revo("engines", "--json")
+e = {x["name"]: x for x in d["engines"]}
+ok("19 engines: block_fields and project_pattern for vertex only",
+   e["vertex"]["block_fields"] == ["project"] and e["vertex"]["project_pattern"]
+   and e["vertex"]["projects"] == [] and e["codex"]["block_fields"] == [] and "projects" not in e["codex"], d)
 reset_files()
 
 print(f"total: {PASS} ok, {FAIL} fail (test directory: {W})")
