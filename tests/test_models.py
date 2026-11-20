@@ -97,6 +97,11 @@ for line in sys.stdin:
                   "supportedReasoningEfforts": eff("low", "high", "ultra")}},
                 {{"id": "gpt-7-nova", "model": "gpt-7-nova", "hidden": False,
                   "supportedReasoningEfforts": eff("medium")}},
+                {{"id": "gpt-8-ultra", "model": "gpt-8-ultra", "hidden": False,
+                  "supportedReasoningEfforts": eff("ultra")}},
+                {{"id": "gpt-8-plain", "model": "gpt-8-plain", "hidden": False}},
+                {{"id": "gpt-8-junk", "model": "gpt-8-junk", "hidden": False,
+                  "supportedReasoningEfforts": [{{}}, {{"reasoningEffort": None}}, {{"reasoningEffort": ""}}]}},
                 {{"id": "secret-hidden", "model": "secret-hidden", "hidden": True, "supportedReasoningEfforts": []}},
                 {{"id": "bad", "model": "bad name/../x", "hidden": False, "supportedReasoningEfforts": []}}]
         print(json.dumps({{"id": m["id"], "result": {{"data": data, "nextCursor": None}}}}), flush=True)
@@ -146,8 +151,8 @@ ok("1 models --refresh --json: exit 0, codex/gemini/vertex refreshed, agy and cl
    rc == 0 and {k: v["status"] for k, v in d.items()} == {"codex": "refreshed", "gemini": "refreshed",
                                                          "vertex": "refreshed"}, out + errs)
 ok("1 codex: hidden and bad names dropped, built-in and new kept",
-   d.get("codex", {}).get("models") == ["gpt-6.1-sol", "gpt-7-nova"]
-   and d.get("codex", {}).get("discovered") == ["gpt-7-nova"], out)
+   d.get("codex", {}).get("models") == ["gpt-6.1-sol", "gpt-7-nova", "gpt-8-ultra", "gpt-8-plain", "gpt-8-junk"]
+   and d.get("codex", {}).get("discovered") == ["gpt-7-nova", "gpt-8-plain", "gpt-8-junk"], out)
 log = open(ENV["CODEX_STUB_LOG"]).read()
 ok("1 codex: only initialize, initialized and model/list (without hidden) are sent",
    [json.loads(x).get("method") for x in log.splitlines()] == ["initialize", "initialized", "model/list"]
@@ -170,6 +175,9 @@ ok("1 neither the token nor the key is printed or saved",
 saved = js(open(SAVED).read())
 ok("1 saved efforts: only those revo allows for the engine",
    saved.get("codex", {}).get("models", [{}])[0].get("efforts") == ["low", "high"], json.dumps(saved))
+se = {x["id"]: x.get("efforts", "missing") for x in saved.get("codex", {}).get("models", [])}
+ok("1 saved efforts: [] when the provider named only unknown efforts, null when it named none (or junk)",
+   se.get("gpt-8-ultra") == [] and se.get("gpt-8-plain") is None and se.get("gpt-8-junk") is None, json.dumps(se))
 
 # 2. engines: merged from the file, offline
 n = len(REQS)
@@ -180,8 +188,10 @@ ok("2 engines --json: vendor names for a GUI",
                                                          "gemini": "Gemini", "vertex": "Gemini"}, out + errs)
 c = e.get("codex", {})
 ok("2 engines --json: built-in models first, discovered after, their efforts and fetch time",
-   c.get("models", [])[:2] == ["default", "gpt-6.1-sol"] and c.get("models", [])[-1] == "gpt-7-nova"
-   and c.get("discovered") == ["gpt-7-nova"] and c.get("model_efforts", {}).get("gpt-7-nova") == ["medium"]
+   c.get("models", [])[:2] == ["default", "gpt-6.1-sol"]
+   and c.get("models", [])[2:] == ["gpt-7-nova", "gpt-8-plain", "gpt-8-junk"]
+   and c.get("discovered") == ["gpt-7-nova", "gpt-8-plain", "gpt-8-junk"] and c.get("unusable") == ["gpt-8-ultra"]
+   and "gpt-8-plain" not in c.get("model_efforts", {}) and c.get("model_efforts", {}).get("gpt-7-nova") == ["medium"]
    and isinstance(c.get("models_fetched_at"), int) and e.get("claude", {}).get("models_fetched_at") is None, out)
 ok("2 engines --json: no request, the stub codex not started",
    len(REQS) == n and open(ENV["CODEX_STUB_LOG"]).read() == log, out)
@@ -338,9 +348,24 @@ with open(SAVED, "w") as f:
     json.dump(saved, f)
 rc, out, errs = revo("engines", "--json")
 c = {x["name"]: x for x in js(out).get("engines", [])}.get("codex", {})
-ok("10 engines: a codex model with no allowed effort is not in model_efforts (it takes default_efforts)",
-   rc == 0 and "gpt-noeff" in c.get("models", []) and "gpt-noeff" not in c.get("model_efforts", {})
-   and all(c.get("model_efforts", {}).values()), out + errs)
+ok("10 engines: a codex model with no allowed effort is not offered, it is in unusable",
+   rc == 0 and "gpt-noeff" not in c.get("models", []) and "gpt-noeff" not in c.get("model_efforts", {})
+   and "gpt-noeff" in c.get("unusable", []) and all(c.get("model_efforts", {}).values()), out + errs)
+saved = js(open(SAVED).read())
+saved["codex"]["models"] += [{"id": "gpt-nodata"}, {"id": "gpt-badeff", "efforts": "high"}, {"id": "gpt-empty", "efforts": []}]
+with open(SAVED, "w") as f:
+    json.dump(saved, f)
+rc, out, errs = revo("engines", "--json")
+c = {x["name"]: x for x in js(out).get("engines", [])}.get("codex", {})
+ok("10 engines: a codex record without an effort list is no data (offered); a saved [] is unusable",
+   rc == 0 and {"gpt-nodata", "gpt-badeff"} <= set(c.get("models", [])) and "gpt-empty" not in c.get("models", [])
+   and {"gpt-noeff", "gpt-empty"} <= set(c.get("unusable", []))
+   and not {"gpt-nodata", "gpt-badeff"} & set(c.get("unusable", [])), out + errs)
+rc, out, errs = revo("set", "1", "model=gpt-noeff", "effort=high")
+ok("10 set: a codex model with no allowed effort is refused, not given default_efforts",
+   rc == 2 and "нет уровней effort" in out + errs and json.load(open(CHAIN))["chain"][0]["model"] != "gpt-noeff", out + errs)
+rc, out, errs = revo("set", "1", "model=gpt-typed-7", "effort=high")
+ok("10 set: a typed codex model with no data takes default_efforts", rc == 0, out + errs)
 
 # 11. review findings: `default` is the model sent for it; a typed model; the vertex project; a broken time
 rc, out, errs = revo("add", "vertex", "default", "xhigh")

@@ -259,8 +259,10 @@ def discover() -> list[dict]:
     for m in r["data"]:
         if not isinstance(m, dict) or m.get("hidden") is True or not isinstance(m.get("model"), str):
             continue
-        eff = [e.get("reasoningEffort") for e in m.get("supportedReasoningEfforts") or [] if isinstance(e, dict)]
-        out.append({"id": m["model"], "efforts": [e for e in EFFORTS if e in eff]})
+        eff = [e.get("reasoningEffort") for e in m.get("supportedReasoningEfforts") or []
+               if isinstance(e, dict) and isinstance(e.get("reasoningEffort"), str) and e["reasoningEffort"]]
+        # None: the provider gave no efforts (no data, default_efforts); [] only when it gave some and none is ours
+        out.append({"id": m["model"], "efforts": [e for e in EFFORTS if e in eff] if eff else None})
     return out
 
 

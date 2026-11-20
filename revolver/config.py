@@ -203,6 +203,12 @@ def check_model_efforts(old: list[dict], new: list[dict]) -> None:
             continue
         saved = models.load() if saved is None else saved
         allowed = models.efforts_for(b["engine"], b["model"], saved)
+        if not allowed:
+            raise ConfigError(tr(f"{b['engine']} {b['model']}: у модели нет уровней effort, которые передаёт revo "
+                                 f"(список провайдера, revo models)",
+                                 f"{b['engine']} {b['model']}: the model has no effort revo can send "
+                                 f"(the provider's list, revo models)"),
+                              "invalid_effort", block=b["id"], field="effort", value=b["effort"])
         if b["effort"] not in allowed:
             raise ConfigError(tr(f"effort {b['effort']!r} для {b['engine']} {b['model']}: допустимо {'/'.join(allowed)}",
                                  f"effort {b['effort']!r} for {b['engine']} {b['model']}: allowed {'/'.join(allowed)}"),

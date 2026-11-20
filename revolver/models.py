@@ -1,6 +1,6 @@
 """Model lists fetched from the providers (`revo models`): ~/.local/state/revolver/models.json.
 
-{engine: {"fetched_at": epoch, "models": [{"id": "...", "efforts": [...]}]}}. Only `revo models` goes to the network
+{engine: {"fetched_at": epoch, "models": [{"id": "...", "efforts": [...] | null}]}}. Only `revo models` goes to the network
 and asks the engines (their discover()); `revo engines` reads this file and merges it with the built-in MODELS
 offline. A fetched model is "discovered": the provider lists it, revo has not run a review with it. Written under
 flock, through a temporary file and rename, like the limits.
@@ -43,9 +43,12 @@ def load() -> dict:
         raw = rec.get("models")
         models = [m for m in (raw if isinstance(raw, list) else []) if isinstance(m, dict)
                   and isinstance(m.get("id"), str) and config.MODEL_RE.match(m["id"])]
+        # efforts: a list narrowed to the engine's — empty when the provider named none revo can send (discover saves
+        # it already narrowed, so a saved [] means exactly that) — or None when the record has no list (no data: not a
+        # reason to hide the model)
         out[name] = {"fetched_at": rec["fetched_at"],
-                     "models": [{"id": m["id"], "efforts": [e for e in (m["efforts"] if isinstance(m.get("efforts"), list)
-                                                                        else []) if e in ENGINES[name].EFFORTS]}
+                     "models": [{"id": m["id"], "efforts": [e for e in m["efforts"] if e in ENGINES[name].EFFORTS]
+                                 if isinstance(m.get("efforts"), list) else None}
                                 for m in models]}
         pr = rec.get("projects")
         if isinstance(pr, list) and hasattr(ENGINES[name], "PROJECT_RE"):
@@ -140,9 +143,12 @@ def merged(mod, saved: dict | None = None) -> dict:
     rec = (load() if saved is None else saved).get(mod.NAME)
     found = rec["models"] if rec else []
     ids = {x["id"] for x in found}
-    discovered = [x["id"] for x in found if x["id"] not in mod.MODELS]
+    # a model the provider lists with no effort revo can send (codex: every review passes one) is known and unusable,
+    # unlike a model there is no data on: it is not offered, and a write refuses it (efforts_for -> [])
+    unusable = [] if hasattr(mod, "model_efforts") else [x["id"] for x in found if x["efforts"] == []]
+    discovered = [x["id"] for x in found if x["id"] not in mod.MODELS and x["id"] not in unusable]
     # an empty list (a broken file, a provider glitch) says nothing about what is served: the built-ins stay
-    builtin = [m for m in mod.MODELS if not ids or m in ids]
+    builtin = [m for m in mod.MODELS if (not ids or m in ids) and m not in unusable]
     # an engine with its own table of efforts per model (gemini, vertex: the API does not list them) takes them from
     # the table, which also covers a list saved by an older revo and the time before the first fetch
     # default_efforts: what a model missing from model_efforts takes (one typed in by hand)
@@ -150,11 +156,10 @@ def merged(mod, saved: dict | None = None) -> dict:
         efforts = {m: mod.model_efforts(m) for m in [DEFAULT_MODEL, *builtin, *discovered]}
         default_efforts = mod.model_efforts("")
     else:
-        # a model with no effort revo allows is left out: it then takes default_efforts, in a picker and on a write
         efforts = {x["id"]: x["efforts"] for x in found if x["efforts"]}
         default_efforts = list(mod.EFFORTS)
     return {"models": [*builtin, *discovered], "discovered": discovered, "model_efforts": efforts,
-            "default_efforts": default_efforts, "models_fetched_at": rec["fetched_at"] if rec else None,
+            "default_efforts": default_efforts, "unusable": unusable, "models_fetched_at": rec["fetched_at"] if rec else None,
             "projects": rec.get("projects", []) if rec else []}
 
 
@@ -175,6 +180,9 @@ def unavailable(mod, blocks, saved: dict | None = None) -> list[str]:
 
 def efforts_for(engine: str, model: str, saved: dict | None = None) -> list[str]:
     """The efforts of one model exactly as `revo engines` shows them to a client: model_efforts[model], else
-    default_efforts. One source, so a write never refuses what a picker offered or takes what it did not."""
+    default_efforts; [] for a model the provider lists with none revo can send. One source, so a write never refuses
+    what a picker offered or takes what it did not."""
     mm = merged(ENGINES[engine], load() if saved is None else saved)
+    if model in mm["unusable"]:
+        return []
     return mm["model_efforts"].get(model) or mm["default_efforts"]

@@ -1060,7 +1060,7 @@ def cmd_engines(as_json: bool) -> int:
         rows.append({"name": m.NAME, "display": m.DISPLAY, "vendor": m.VENDOR, "efforts": list(m.EFFORTS),
                      "models": [DEFAULT_MODEL, *mm["models"]], "discovered": mm["discovered"],
                      "model_efforts": mm["model_efforts"], "models_fetched_at": mm["models_fetched_at"],
-                     "default_efforts": mm["default_efforts"],
+                     "default_efforts": mm["default_efforts"], "unusable": mm["unusable"],
                      "unavailable": models.unavailable(m, [(b.model, b.project) for b in blocks if b.engine == m.NAME],
                                                        saved),
                      "custom_model": True, "model_pattern": config.MODEL_RE.pattern, "hard": m.HARD,

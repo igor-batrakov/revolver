@@ -155,7 +155,7 @@ contains CLI output (`tests/test_revo.sh` 45). `seen_at` is `null` for `legacy`.
               "efforts": ["low", "medium", "high", "xhigh", "max"],
               "models": ["default", "gpt-6.1-sol", "gpt-6-astra", "gpt-6.1-terra"], "discovered": ["gpt-6.1-terra"],
               "model_efforts": {"gpt-6.1-sol": ["low", "medium", "high", "xhigh", "max"], "…": ["…"]},
-              "models_fetched_at": 1794681672, "custom_model": true,
+              "unusable": [], "models_fetched_at": 1794681672, "custom_model": true,
               "model_pattern": "^[A-Za-z0-9._-]+$", "hard": true,
               "installed": true, "path": "/opt/homebrew/bin/codex"}, "…"]}
 ```
@@ -166,8 +166,12 @@ contains CLI output (`tests/test_revo.sh` 45). `seen_at` is `null` for `legacy`.
   its own. With `custom_model` true, any name matching `model_pattern` may be entered. The built-in models come
   first, then those found by `revo models` and not built in: they are also listed in `discovered` (the provider
   offers them, revo has not reviewed with them yet). Once a non-empty list is fetched, a built-in model missing from
-  it is left out of `models`. `model_efforts` has the efforts of each model, already narrowed to `efforts` and never
-  empty (a model left with none is not listed there): from the
+  it is left out of `models`. A `codex` model whose efforts the provider lists, none of them in `efforts`, is in
+  `unusable` instead of `models` and `model_efforts`: a review always passes an effort, so it cannot be used, and a
+  write with it gets `invalid_effort`; a client typing a model by hand checks `unusable` before offering
+  `default_efforts`. A model the provider gives no efforts for is not unusable (no data: `default_efforts`).
+  `unusable` is `[]` for the other engines. `model_efforts` has the efforts of each model, already narrowed to `efforts` and never
+  empty: from the
   provider for `codex` (`model/list`), from revo's own table for `gemini` and `vertex` (the API does not list
   thinking levels; given for built-in models before the first fetch too, and for `default`: the model these
   engines send for it). A model missing from `model_efforts` (one typed in by hand) takes `default_efforts`: `efforts`
