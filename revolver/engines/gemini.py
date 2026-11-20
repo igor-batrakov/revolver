@@ -61,9 +61,25 @@ def model_name(block) -> str:
     return DEFAULT_API_MODEL if block.model == DEFAULT_MODEL else block.model
 
 
+def local_test_url(env: str) -> str | None:
+    """The test server address from env, without a trailing slash, only when it really points at 127.0.0.1 with a
+    port: parsed, not matched by prefix — http://127.0.0.1:80@host.example starts the same and goes to host.example.
+    Anything else (userinfo, another host or scheme, no port, a query or fragment) is ignored: None."""
+    u = os.environ.get(env, "")
+    try:
+        p = urllib.parse.urlsplit(u)
+        port = p.port
+    except ValueError:
+        return None
+    # the netloc itself, not port normalised back: 127.0.0.1:08080 is the same local port (urllib connects to 8080)
+    if (p.scheme != "http" or p.hostname != "127.0.0.1" or port is None
+            or not re.fullmatch(r"127\.0\.0\.1:0*[0-9]{1,5}", p.netloc) or p.query or p.fragment):
+        return None
+    return u.rstrip("/")
+
+
 def base_url() -> str:
-    u = os.environ.get(TEST_URL_ENV, "")
-    return u.rstrip("/") if u.startswith("http://127.0.0.1:") else API
+    return local_test_url(TEST_URL_ENV) or API
 
 
 def url(block) -> str:
@@ -318,6 +334,10 @@ def context(target: Target, root: str, exclude: tuple = (), keep: tuple = ()) ->
     for p in new:
         if not any(q == p for q, _ in full):
             notes.append(tr(f"новый файл {p} не текстовый — не отправлен", f"new file {p} is not text — not sent"))
+    if not diff.strip() and not full and not excluded:
+        # e.g. only an untracked binary file: a paid request with no change in it would come back "no issues"
+        raise ContextError(tr("нечего отправить: в изменении нет текста (только нетекстовые файлы)",
+                              "nothing to send: the change has no text (non-text files only)"))
 
     rules = _rules(root)
     parts = []

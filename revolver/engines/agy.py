@@ -22,9 +22,9 @@ BLOCKED = True
 
 def blocked_message() -> str:
     return tr("agy отключён: Google запрещает вызывать Antigravity из сторонних программ (ToS) — используйте движок "
-              "gemini (Gemini API)",
+              "vertex (Vertex AI) или gemini (Gemini API)",
               "agy is disabled: Google forbids driving Antigravity from third-party tools (ToS) — use the gemini "
-              "engine (Gemini API)")
+              "or vertex engine (Gemini API, Vertex AI)")
 
 DISPLAY = "Gemini"
 VENDOR = "Gemini"

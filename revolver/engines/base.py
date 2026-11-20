@@ -5,7 +5,7 @@ import os
 import re
 import subprocess
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 DEFAULT_MODEL = "default"   # no model is passed to the CLI, it uses its own
 
@@ -30,11 +30,10 @@ class Result:
     rc: int = 0
     text: str = ""           # what to print as the review
     raw: str = ""            # the whole CLI output
-    kind: str = "ok"         # ok | limit (account limit, only Codex for now) | fail
+    kind: str = "ok"         # ok | limit (a Codex account limit, or too big for gemini/vertex) | fail
     log: str | None = None
     until: int | None = None  # until when the engine is limited (only when the CLI said so)
     reset_at: str = ""       # reset time as the CLI wrote it
-    notes: list[str] = field(default_factory=list)
     too_big: bool = False    # kind=fail, but the change is over the engine's size limit: limit fallbacks take it over
 
 

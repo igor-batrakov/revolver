@@ -597,6 +597,8 @@ OUT=$(cd "$W/repo" && AGY_MODEL=gemini-4-argon-high REVO_AS=agy-review "$SRC/rev
 ok "52 agy-review: exit 1, agy not called" '[ $RC -eq 1 ] && [ ! -s "$LOG" ] && grep -q "agy отключён" <<<"$OUT"'
 OUT=$(cd "$W/repo" && REVO_AS=agy-review "$SRC/revo" --json 2>/dev/null); RC=$?
 ok "52 agy-review --json: exit 1, error agy_disabled in stdout" '[ $RC -eq 1 ] && [ ! -s "$LOG" ] && python3 -c "import json,sys; d=json.load(sys.stdin); sys.exit(0 if d[\"ok\"] is False and d[\"error\"][\"code\"] == \"agy_disabled\" else 1)" <<<"$OUT"'
+OUT=$(cd "$W/repo" && "$SRC/revo" doctor --json 2>/dev/null); RC=$?
+ok "52 doctor with agy on: not healthy, engine:agy agy_disabled (agy in PATH does not matter)" '[ $RC -eq 1 ] && [ ! -s "$LOG" ] && python3 -c "import json,sys; d=json.load(sys.stdin); c={x[\"name\"]: x for x in d[\"checks\"]}; sys.exit(0 if d[\"healthy\"] is False and c[\"engine:agy\"][\"code\"] == \"agy_disabled\" and \"cli:agy\" in c and \"hook:agy\" in c else 1)" <<<"$OUT"'
 setm ok ok ok; rm -f "$CFG"
 OUT=$(cd "$W/repo" && "$SRC/revo" dry 2>&1); RC=$?
 ok "52 built-in defaults: the agy block is off" '[ $RC -eq 0 ] && ! grep -q "^[0-9]*\. agy:" <<<"$OUT"'

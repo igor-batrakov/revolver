@@ -14,8 +14,8 @@ The contract for GUIs and scripts. A client never reads or writes Revolver's fil
 - JSON goes to stdout whatever the outcome, non-zero exit codes included. A human-readable error line is repeated in
   stderr.
 - JSON comes from `version`, `ls`, `status`, `engines`, `models`, `dry`, `doctor`, `apply`, `level`, the review and
-  `revo --auto`. The other commands (`on/off/up/down/set/add`, `reset`, `trust`, `hook`, `rule`, `pre-push`, `accept`,
-  `help`) answer `--json` with a `usage` error right away and do nothing.
+  `revo --auto`. The other commands (`on/off/up/down/set/add`, `rounds`, `missing`, `reset`, `init`, `trust`, `untrust`,
+  `hook`, `rule`, `pre-push`, `accept`, `help`) answer `--json` with a `usage` error right away and do nothing.
 - `version`, `ls`, `status`, `engines` and `apply` use no network and run no engine CLIs. They take tens of
   milliseconds plus the Python start-up.
 - A GUI runs revo with cwd `/`. A project's `.revolver.json` is then not visible, and the GUI edits only the global
@@ -291,7 +291,9 @@ if another session edited the config in between, the result is exit 4, not an ed
 ```
 
 `ok` means the command ran. Whether the chain is ready is in `healthy`, with exit code 0 or 1. Checks: `config`,
-`trust` (a note only), `cli:<engine>` for enabled engines with a CLI, `key:gemini` for an enabled gemini engine
+`trust` (a note only), `chain` (`no_enabled_blocks`, `no_required_blocks`), `engine:<engine>` for an enabled
+engine that never runs (`agy_disabled`: agy is blocked, whatever is installed; its usual `cli:` and `hook:` rows
+are given too), `cli:<engine>` for enabled engines with a CLI, `key:gemini` for an enabled gemini engine
 (`key_missing`; the detail says where the key comes from, never the key), `auth:vertex` for an enabled vertex engine
 (`auth_missing`: no `gcloud` in `PATH`; gcloud is not run), `hook:agy` (`hook_missing`, `hook_stale`,
 `registry_invalid`, `hook_source_missing`), `hook:claude`, `model:<id>` for an enabled block whose model the
@@ -301,7 +303,7 @@ stale registry entries that can be removed.
 ## Other `--json`
 
 - The review (`revo --json …`) is a run object (`revolver/cli.py`, `run_json`): `ok` (every required block got a
-  review), `exit`, `status` (`complete`, `partial`, `none`), `label`, `missing` (`id`s of required blocks without a
+  review), `exit`, `status` (`complete`, `partial`, `none`), `target` (`kind`, `ref`, `hard`), `label`, `missing` (`id`s of required blocks without a
   review), `missing_review`, `reviews` — one entry per required block: `required` (its `id`), `ok`, `reviewer`,
   `verdict`, `issues`, `review`, `log`, `label`, `attempts`. The top-level `reviewer`, `verdict`, `issues`, `review`,
   `log` are the first review (with one required block, the only one); top-level `attempts` are all of them. A launch

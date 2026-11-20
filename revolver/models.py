@@ -76,9 +76,12 @@ def _locked():
 
 def _save(name: str, models: list[dict], now: int, projects: list[dict] | None = None,
           project: str | None = None) -> None:
-    """project: the resolved project the list was fetched for (engines with projects)."""
+    """project: the resolved project the list was fetched for (engines with projects). projects None: not fetched
+    this time (gcloud failed) — the saved list is kept."""
     with _locked():
         data = load()
+        if projects is None:
+            projects = data.get(name, {}).get("projects")
         data[name] = {"fetched_at": now, "models": models, **({"projects": projects} if projects is not None else {}),
                       **({"project": project} if project else {})}
         fd, tmp = tempfile.mkstemp(dir=state.state_dir(), prefix=".models-", suffix=".json")

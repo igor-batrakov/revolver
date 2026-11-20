@@ -57,8 +57,7 @@ def model_efforts(name: str) -> list[str]:
 
 
 def base_url() -> str:
-    u = os.environ.get(TEST_URL_ENV, "")
-    return u.rstrip("/") if u.startswith("http://127.0.0.1:") else API
+    return gemini.local_test_url(TEST_URL_ENV) or API
 
 
 def _gcloud(*args: str) -> tuple[int, str]:
@@ -113,8 +112,8 @@ CATALOG = "https://aiplatform.googleapis.com/v1beta1/publishers/google/models"
 
 
 def catalog_url() -> str:
-    u = os.environ.get(TEST_URL_ENV, "")
-    return u.rstrip("/") + "/v1beta1/publishers/google/models" if u.startswith("http://127.0.0.1:") else CATALOG
+    u = gemini.local_test_url(TEST_URL_ENV)
+    return u + "/v1beta1/publishers/google/models" if u else CATALOG
 
 
 def _served(model: str, proj: str, headers: dict, local: bool) -> bool:
@@ -135,14 +134,18 @@ def _served(model: str, proj: str, headers: dict, local: bool) -> bool:
         raise DiscoverError("network", tr("нет ответа от API", "no answer from the API")) from None
 
 
-def projects() -> list[dict]:
+def projects() -> list[dict] | None:
     """`revo models`: the active projects the gcloud account can see, for a picker ({"id", "name"}). Read-only; an
-    error gives an empty list (the picker then takes a typed id)."""
+    error gives None, so a passing gcloud failure does not wipe the saved list (the picker also takes a typed id)."""
     rc, out = _gcloud("projects", "list", "--filter=lifecycleState:ACTIVE", "--format=json(projectId,name)")
+    if rc != 0:
+        return None
     try:
-        data = json.loads(out) if rc == 0 else []
+        data = json.loads(out)
     except ValueError:
-        return []
+        return None
+    if not isinstance(data, list):
+        return None
     return [{"id": p["projectId"], "name": str(p.get("name") or "")[:100]} for p in data if isinstance(p, dict)
             and isinstance(p.get("projectId"), str) and PROJECT_RE.match(p["projectId"])][:200]
 

@@ -4,8 +4,8 @@ whole chain.
 
 role: every enabled required block runs (in parallel); a fallback block reviews for the topmost required block above
 it that gave no review yet, when its takes_over condition holds (docs/SPEC-stage3-chain.md §1):
-  limit    — that required block, or a fallback already tried for it, hit an account limit (only the codex adapter
-             detects one for now);
+  limit    — that required block, or a fallback already tried for it, hit an account limit (the codex adapter
+             detects one), or the change is too big for a gemini/vertex request;
   any_fail — no review for any reason;
   -        — a required block. On a fallback "-" means any_fail.
 A chain where no block has a role (older configs) keeps its old meaning: the first enabled block is required, the
@@ -251,7 +251,8 @@ def check_required(blocks) -> None:
 
 def validate(data: dict, where: str | None = None) -> dict:
     where = where or tr("конфиг", "config")
-    if data.get("version", 1) != 1:
+    # True == 1 in Python: a bool is not a version number
+    if isinstance(data.get("version", 1), bool) or data.get("version", 1) != 1:
         raise ConfigError(tr(f"{where}: версия {data.get('version')} не поддерживается",
                              f"{where}: version {data.get('version')} is not supported"), "unsupported_version",
                           field="version", value=data.get("version"))
@@ -322,11 +323,13 @@ def validate(data: dict, where: str | None = None) -> dict:
                                  f"{where}: block {i} — unknown fields {', '.join(sorted(unknown))}"), "unknown_field",
                               block=bid, field=sorted(unknown)[0])
     if data.get("second"):
-        raise ConfigError(tr(f"{where}: second (вторые ревьюеры) на этапе 1 не поддерживается — оставьте []",
-                             f"{where}: second (extra reviewers) is not supported yet — leave []"),
+        raise ConfigError(tr(f"{where}: second (вторые ревьюеры) не поддерживается — оставьте []; несколько "
+                             "ревьюеров — несколько обязательных блоков",
+                             f"{where}: second (extra reviewers) is not supported — leave []; for several reviewers "
+                             "use several required blocks"),
                           "unsupported_second", field="second")
     w = data.get("limit_max_wait_min", 30)
-    if not isinstance(w, int) or w < 1:
+    if not isinstance(w, int) or isinstance(w, bool) or w < 1:
         raise ConfigError(tr(f"{where}: limit_max_wait_min — целое число минут ≥ 1", f"{where}: limit_max_wait_min — whole minutes ≥ 1"), "invalid_value",
                           field="limit_max_wait_min", value=w)
     if data.get("lang", "en") not in LANGS:

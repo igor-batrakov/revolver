@@ -543,5 +543,31 @@ ok("19 engines: block_fields and project_pattern for vertex only",
    and e["vertex"]["projects"] == [] and e["codex"]["block_fields"] == [] and "projects" not in e["codex"], d)
 reset_files()
 
+# a bool is not a number (True == 1 in Python): version and limit_max_wait_min refuse true
+for field, code in (("version", "unsupported_version"), ("limit_max_wait_min", "invalid_value")):
+    reset_files()
+    os.makedirs(os.path.dirname(CFG), exist_ok=True)
+    with open(CFG, "w") as f:
+        json.dump({"version": 1, "chain": [{"id": "codex", "engine": "codex", "model": "default", "effort": "high",
+                                            "on": True, "role": "required", "takes_over": "-"}], field: True}, f)
+    rc, d, _ = revo("ls", "--json")
+    ok(f"{field}: true is refused ({code})", rc != 0 and d.get("error", {}).get("code") == code, d)
+reset_files()
+
+# revo add: the same add as apply — roles written into the chain, the new block a fallback
+for name, chain0 in (("an empty chain", []),
+                     ("a chain without roles", [{"id": "codex", "engine": "codex", "model": "default",
+                                                 "effort": "high", "on": True, "takes_over": "-"}])):
+    reset_files()
+    os.makedirs(os.path.dirname(CFG), exist_ok=True)
+    with open(CFG, "w") as f:
+        json.dump({"version": 1, "chain": chain0}, f)
+    p = subprocess.run([REVO, "add", "claude", "default", "high"], capture_output=True, text=True, cwd="/", env=ENV)
+    ch = json.load(open(CFG))["chain"]
+    ok(f"add to {name}: the new block is a fallback, every block has its role in the file",
+       p.returncode == 0 and ch[-1]["engine"] == "claude" and ch[-1].get("role") == "fallback"
+       and ch[-1]["on"] is False and all("role" in b for b in ch), p.stdout + p.stderr + json.dumps(ch))
+reset_files()
+
 print(f"total: {PASS} ok, {FAIL} fail (test directory: {W})")
 sys.exit(1 if FAIL else 0)

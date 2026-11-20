@@ -39,8 +39,8 @@ recorded.
 
 **Gemini on Vertex AI (`vertex` engine).** The same review through Google Cloud, authorised by your `gcloud` login
 instead of a key — for organisations that disallow API keys, or to pay with Google Cloud credits. revo takes a
-short-lived token from `gcloud auth print-access-token` (never printed) and the project from `REVO_VERTEX_PROJECT` or
-`gcloud config get-value project`; the project is billed (`x-goog-user-project`). Enable the Vertex AI API
+short-lived token from `gcloud auth print-access-token` (never printed) and the project from the block's `project`
+field, else `REVO_VERTEX_PROJECT`, else `gcloud config get-value project`; the project is billed (`x-goog-user-project`). Enable the Vertex AI API
 (`aiplatform.googleapis.com`) in the project first.
 
 ```
@@ -143,8 +143,9 @@ Every block has a `role`, and the chain is read top to bottom:
 `takes_over` of a fallback says which failure it covers:
 
 - `any_fail` — no review for any reason;
-- `limit` — an account limit (of the required block or of a fallback already tried for it; only the codex adapter
-  detects limits for now).
+- `limit` — an account limit (of the required block or of a fallback already tried for it; the codex adapter
+  detects limits), or a change too big for the gemini/vertex request (over 600 KB even without full files): a
+  fallback of another kind, such as claude, can still review it.
 
 A required block has `takes_over` `-`. A chain where no block has a `role` (an older config) keeps its old meaning:
 the first enabled block is required, the rest are fallbacks. The first edit that sets a role writes these roles into
@@ -174,7 +175,7 @@ Fields of `~/.config/revolver/chain.json`:
 
 | Field | Meaning |
 |---|---|
-| `chain` | blocks in order: `id` (letters, digits, `._-`), `engine` (`codex`, `claude`, `gemini`, `vertex`, `agy` — disabled), `model` (`default` or a name of letters, digits, `._-`; for gemini and vertex `default` is `gemini-3.8-flash`), `effort` (codex and claude: low/medium/high/xhigh/max; gemini and vertex: low/medium/high, the thinking level; agy: low/medium/high, appended to the model name), `on`, `role`, `takes_over` |
+| `chain` | blocks in order: `id` (letters, digits, `._-`), `engine` (`codex`, `claude`, `gemini`, `vertex`, `agy` — disabled), `model` (`default` or a name of letters, digits, `._-`; for gemini and vertex `default` is `gemini-3.8-flash`), `effort` (codex and claude: low/medium/high/xhigh/max; gemini and vertex: low/medium/high, and xhigh where the model takes it, the thinking level; agy: low/medium/high, appended to the model name), `on`, `role`, `takes_over`, `project` (vertex only: the Google Cloud project to use and bill) |
 | `limit_max_wait_min` | the longest a recorded account limit keeps an engine out, minutes (30) |
 | `review_rounds` | review runs per commit for the agent's rules (2); one number for the whole chain, a trusted `.revolver.json` may set its own |
 | `missing_review` | a required block without a review while others reviewed: `ask` (the commit waits) or `note` (commit with a note) |

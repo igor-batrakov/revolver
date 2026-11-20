@@ -28,7 +28,7 @@ revo level [--json] [--min 1|2] [--hard] [--base <коммит>]    только
 revo hook pre-push [--yes]                   git-хук: push ждёт нужного ревью (без --yes — показать)
 revo rule [--yes [AGENTS.md|CLAUDE.md]]      правило для агента: показать / дописать в файл проекта
 revo accept <коммит>                         историю до коммита считать проверенной без ревью (в терминале, y/N)
-revo ls [--json]                             цепочка: № / вкл / движок / модель / effort / подхватывает / лимит
+revo ls [--json]                             цепочка: № / вкл / id / роль / движок / модель / effort / подхватывает / лимит
 revo on N | off N | up N | down N            включить, выключить, поднять, опустить блок
 revo set N model=… effort=… takes_over=… role=…   правка блока (effort проверяется по движку;
                                              role=required — обязательный, fallback — запасной;
@@ -55,7 +55,7 @@ revo level [--json] [--min 1|2] [--hard] [--base <commit>]    the level only: re
 revo hook pre-push [--yes]                   git hook: a push waits for the needed review (without --yes — preview)
 revo rule [--yes [AGENTS.md|CLAUDE.md]]      the agent rule: print / append to the project file
 revo accept <commit>                         count the history up to the commit as reviewed (in a terminal, y/N)
-revo ls [--json]                             chain: # / on / engine / model / effort / takes over / limit
+revo ls [--json]                             chain: # / on / id / role / engine / model / effort / takes over / limit
 revo on N | off N | up N | down N            enable, disable, move a block up or down
 revo set N model=… effort=… takes_over=… role=…   edit a block (effort is checked per engine;
                                              role=required or fallback; project=<id>|- — the Google
@@ -305,7 +305,9 @@ def light_chain(blocks: list[Block]) -> list[Block]:
                 b = dataclasses.replace(b, on=False)
             else:
                 seen = True
-                if "medium" in b.mod.EFFORTS:
+                # medium only where this model takes it (the provider's list, revo models): a level the provider
+                # refuses is a failure of the required block, not a limit — no fallback would take over
+                if "medium" in models.efforts_for(b.engine, b.model):
                     b = dataclasses.replace(b, effort="medium")
         out.append(b)
     return out
@@ -426,6 +428,26 @@ def cmd_level(rest: list[str], as_json: bool) -> int:
     return code
 
 
+def _push_base(base: str | None, tip: str, todo: list[tuple[str, list[str]]]) -> str | None:
+    """The base to record for an allowed level-0 push: one whose range to tip holds every let-through commit under
+    tip, not only the anchor's range. Pushed commits can start before the anchor (a first push with no journal and
+    no upstream: the anchor is tip's parent); recording that anchor would drop them from the debt.
+    A range is all a record can say. When the wider range also holds a commit a review already covered, that commit
+    goes to review again with the next --auto: a review too many, never a let-through commit missing from the debt
+    (a level must not come out lower than the spec says)."""
+    if base is None:
+        return None
+    mine = {c: ps for c, ps in todo if auto.is_ancestor(c, tip)}
+    bases = {base}
+    for c, ps in mine.items():
+        if not ps:
+            return None   # a root commit was let through: the range starts at the root
+        bases.update(p for p in ps if p not in mine)
+    if len(bases) == 1:
+        return base
+    return auto.git("merge-base", "--octopus", *sorted(bases), ok_codes=(0, 1)).strip() or None
+
+
 def cmd_prepush(rest: list[str]) -> int:
     """git pre-push: stdin lines "<local ref> <local sha> <remote ref> <remote sha>". The pushed commits that no
     review with exit 0 covered must be level 0 within the debt; no network, no reviewers."""
@@ -433,6 +455,7 @@ def cmd_prepush(rest: list[str]) -> int:
     pushed: dict[str, list[str]] = {}
     debt: dict[str, list[str]] = {}
     ranges: list[tuple[str | None, str]] = []
+    refs: list[tuple[str, str]] = []   # (local ref, its tip) of every pushed ref
     for line in sys.stdin:
         parts = line.split()
         if len(parts) != 4 or auto.null_sha(parts[1]):
@@ -448,8 +471,9 @@ def cmd_prepush(rest: list[str]) -> int:
         # pushing one note at a time does not dodge the debt limit
         tip = auto.rev(lsha)
         if tip:
-            base, _ = auto.anchor(tip)
+            base, _ = auto.anchor(tip, parts[0])
             ranges.append((base, tip))
+            refs.append((parts[0], tip))
             for c, ps in auto.commits(base, tip):
                 debt.setdefault(c, ps)
     if not auto.uncovered(list(pushed.items())):
@@ -464,7 +488,7 @@ def cmd_prepush(rest: list[str]) -> int:
         # the allowed unreviewed range stays in the journal with its original base: after the push the upstream
         # moves, and without this record the next anchor would start after these commits, resetting the debt
         for base, tip in ranges:
-            auto.record({**auto.entry(a, loaded, "push", 0, False), "base": base, "head": tip})
+            auto.record({**auto.entry(a, loaded, "push", 0, False), "base": _push_base(base, tip, todo), "head": tip})
         err("revo pre-push", tr(f"{len(todo)} коммит(ов) уровня 0 без ревью — в пределах долга",
                                 f"{len(todo)} level 0 commit(s) without a review — within the debt"))
         return 0
@@ -472,6 +496,32 @@ def cmd_prepush(rest: list[str]) -> int:
                             "запустите revo --auto",
                             f"push stopped: {len(todo)} commit(s) without a review, {level_text(a)} needed — "
                             "run revo --auto"))
+    head = auto.rev("HEAD")
+    for c, ps in todo:
+        if not ps and c != head and head and auto.is_ancestor(c, head):
+            # revo --auto (it works on HEAD) never covers a root commit with commits after it (a reviewer sees a
+            # diff against a commit): without this hint the user would loop between "run revo --auto" and "nothing
+            # to review". A root that is HEAD itself (the only commit) is reviewed by --auto as a commit; a root of
+            # another branch is not in HEAD's history — revo accept would refuse it, --auto on that branch reviews it
+            err("revo pre-push", tr(f"первый коммит {c[:12]} ревью не покрывает (ревьюер видит дифф против коммита) — "
+                                    f"принять его без ревью может только пользователь: revo accept {c[:12]} в терминале",
+                                    f"the first commit {c[:12]} is never covered by a review (a reviewer sees a diff "
+                                    f"against a commit) — only the user can accept it: revo accept {c[:12]} in a "
+                                    "terminal"))
+    todo_set = {c for c, _ in todo}
+    for ref, tip in refs:
+        if head and auto.is_ancestor(tip, head):
+            continue
+        if not any(auto.is_ancestor(c, tip) for c in todo_set):
+            continue   # this ref brings no unreviewed commit
+        # revo --auto reviews HEAD only: from another branch it answers "nothing to review" and the push is
+        # refused again
+        # a tag or a sha is not a branch: git switch takes it only with --detach
+        name = ref[len("refs/heads/"):] if ref.startswith("refs/heads/") else ref
+        switch = f"git switch {name}" if ref.startswith("refs/heads/") else f"git switch --detach {tip[:12]}"
+        err("revo pre-push", tr(f"{name} — не текущая ветка, revo --auto ревьюит HEAD: {switch}, затем revo --auto",
+                                f"{name} is not the current branch, revo --auto reviews HEAD: {switch}, then "
+                                "revo --auto"))
     return 1
 
 
@@ -743,6 +793,10 @@ def cmd_doctor(as_json: bool) -> int:
                                                  "another model (revo set) or revo models --refresh"),
                       "model_unavailable")
         for e in engines:
+            if getattr(ENGINES[e], "BLOCKED", False):
+                # an enabled blocked engine never reviews, whatever is installed: not "all fine". An extra row, the
+                # usual cli:/hook: rows stay (schema 2 clients look them up by name)
+                check(f"engine:{e}", False, agy.blocked_message(), "agy_disabled")
             if hasattr(ENGINES[e], "ready"):
                 ok, detail = ENGINES[e].ready()
                 name = getattr(ENGINES[e], "READY_CHECK", "key")
@@ -883,12 +937,14 @@ def cmd_edit(cmd: str, rest: list[str]) -> int:
         config.check_effort(engine, effort)
 
         def add(data: dict) -> None:
+            # the same add as revo apply: roles written into the chain first, the new block a fallback — in a chain
+            # with nothing else enabled a block without a role would be derived as required
             ids = {b["id"] for b in data["chain"]}
             bid, n = engine, 2
             while bid in ids:
                 bid, n = f"{engine}{n}", n + 1
-            data["chain"].append({"id": bid, "engine": engine, "model": model, "effort": effort, "on": False,
-                                  "takes_over": "any_fail"})
+            config.apply_ops(data, {"add": [{"id": bid, "engine": engine, "model": model, "effort": effort,
+                                             "on": False, "takes_over": "any_fail"}]})
         new, _, _ = config.change_global(add, None)
         i = len(new["chain"]) - 1
     else:

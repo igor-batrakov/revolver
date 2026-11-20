@@ -206,7 +206,7 @@ def _rpc(method: str, params: dict | None = None):
                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     except OSError:
         return None
-    end = time.time() + PROBE_TIMEOUT
+    end = time.monotonic() + PROBE_TIMEOUT
     buf = b""
     req = {"id": 2, "method": method, **({"params": params} if params is not None else {})}
     try:
@@ -214,8 +214,8 @@ def _rpc(method: str, params: dict | None = None):
                     {"method": "initialized"}, req):
             p.stdin.write(json.dumps(msg).encode() + b"\n")
         p.stdin.flush()
-        while time.time() < end:
-            if not select.select([p.stdout], [], [], end - time.time())[0]:
+        while time.monotonic() < end:
+            if not select.select([p.stdout], [], [], max(0.0, end - time.monotonic()))[0]:
                 break
             chunk = os.read(p.stdout.fileno(), 65536)
             if not chunk:

@@ -80,7 +80,8 @@ with open(os.path.join(STUB, "gcloud"), "w") as f:
     f.write('#!/bin/sh\ncase "$*" in\n'
             '  "auth print-access-token") echo ya29.test-token;;\n'
             '  "config get-value project") echo p-test-123;;\n'
-            '  "projects list --filter=lifecycleState:ACTIVE --format=json(projectId,name)") echo \'[{"projectId": '
+            '  "projects list --filter=lifecycleState:ACTIVE --format=json(projectId,name)") '
+            '[ -n "$GCLOUD_PROJECTS_FAIL" ] && exit 1; echo \'[{"projectId": '
             '"p-test-123", "name": "Test"}, {"projectId": "Bad/Id", "name": "x"}]\';;\n'
             '  *) exit 2;;\nesac\n')
 # stub codex app-server: answers model/list (one hidden model, one effort revo does not know); logs every request
@@ -221,11 +222,17 @@ MODE["truncate"] = False
 # 5. not ready: skipped without a request
 n = len(REQS)
 env = {k: v for k, v in ENV.items() if k != "GEMINI_API_KEY"}
-env.update(HOME=os.path.join(W, "home"))   # no keychain entry for the test service in a fresh HOME
-rc, out, errs = revo("models", "--refresh", "--json", env=dict(env, PATH="/usr/bin:/bin"))
+# the macOS keychain does not follow HOME: a stub security (no such item) keeps a real key of this machine out
+nokc = os.path.join(W, "nokeychain")
+os.makedirs(nokc, exist_ok=True)
+with open(os.path.join(nokc, "security"), "w") as f:
+    f.write("#!/bin/sh\nexit 44\n")
+os.chmod(os.path.join(nokc, "security"), 0o755)
+rc, out, errs = revo("models", "--refresh", "--json", env=dict(env, PATH=nokc + ":/usr/bin:/bin"))
 d = js(out).get("engines", {})
-ok("5 no codex/gcloud in PATH: skipped, not_ready, no request to the stubs",
+ok("5 no codex/gcloud in PATH, no gemini key: skipped, not_ready, no request to the stubs",
    rc == 0 and d.get("codex", {}).get("status") == "skipped" and d.get("vertex", {}).get("status") == "skipped"
+   and d.get("gemini", {}).get("status") == "skipped"
    and d.get("codex", {}).get("error", {}).get("code") == "not_ready"
    and not [r for r in REQS[n:] if r["path"].startswith(("/v1beta1", "/projects"))], out)
 
@@ -269,6 +276,10 @@ rc, out, errs = revo("engines", "--json")
 e = {x["name"]: x for x in js(out).get("engines", [])}
 ok("9 engines --json: the same projects, offline", e.get("vertex", {}).get("projects") == [{"id": "p-test-123",
                                                                                          "name": "Test"}], out)
+rc, out, errs = revo("models", "--refresh", "--json", env={**ENV, "GCLOUD_PROJECTS_FAIL": "1"})
+ok("9 a failed gcloud projects list keeps the saved projects",
+   rc == 0 and js(open(SAVED).read()).get("vertex", {}).get("projects") == [{"id": "p-test-123", "name": "Test"}],
+   out + errs)
 with open(os.path.join(W, "cfg", "revolver", "chain.json"), "w") as f:
     json.dump({"version": 1, "chain": [
         {"id": "sol", "engine": "codex", "model": "m", "effort": "high", "role": "required", "takes_over": "-"},

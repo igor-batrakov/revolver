@@ -222,8 +222,13 @@ SECRETS = [
     ("assignment", re.compile(r"(?i)(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key)"
                               r"[\"']?\s*[:=]\s*[\"']([^\s\"'$<>{}()]{16,})[\"']")),
 ]
+# Files the reviewers never read are secrets here too, or they would be pushed unseen. Left out on purpose: .npmrc,
+# .envrc, *secret*, credentials* — often committed without a secret (a registry, direnv `use nix`, source code);
+# their added lines still go through the SECRETS detectors.
 SECRET_FILES = (".env", ".env.*", "*.pem", "*.key", "*.p12", "*.pfx", "*.jks", "*.keystore", "id_rsa", "id_rsa.*",
-                "id_ed25519", "id_ed25519.*", "id_ecdsa", "id_ecdsa.*", "id_dsa")
+                "id_ed25519", "id_ed25519.*", "id_ecdsa", "id_ecdsa.*", "id_dsa", "*.kdbx", "*.ovpn", ".netrc",
+                ".pgpass", ".pypirc", ".htpasswd")
+SECRET_DIRS = (".ssh", ".gnupg", ".aws")
 SECRET_FILES_OK = (".env.example", ".env.sample", ".env.template", ".env.dist", "*.pub")
 
 
@@ -238,6 +243,8 @@ def secret_file(path: str) -> bool:
     name = path.rsplit("/", 1)[-1].lower()
     if any(fnmatch.fnmatchcase(name, p) for p in SECRET_FILES_OK):
         return False
+    if any(d.lower() in SECRET_DIRS for d in path.split("/")[:-1]):
+        return True
     return any(fnmatch.fnmatchcase(name, p) for p in SECRET_FILES)
 
 
@@ -377,6 +384,10 @@ def assess_commit(a: Assessment, c: str, parents: list[str], rules: dict, tree0:
             up(1, "symlink", _at(p, tr("симлинк", "symlink")), p)
         elif ch.status in "MT" and ch.old_mode != ch.new_mode:
             up(1, "mode", _at(p, tr(f"права {ch.old_mode} → {ch.new_mode}", f"mode {ch.old_mode} → {ch.new_mode}")), p)
+        elif ch.status != "D" and ch.new_mode == "100755":
+            # an executable file is a script whatever its extension (run.md with a shebang): a new one and an edit of
+            # one alike — commands added to it are code, so never level 0
+            up(1, "mode", _at(p, tr("исполняемый файл", "executable file")), p)
         for q in filter(None, (p, ch.old_path)):
             pat = first_match(q, rules["force2"])
             if pat:
@@ -540,11 +551,12 @@ def covered_ranges() -> list[tuple[str | None, str]]:
     return out
 
 
-def anchor(head: str) -> tuple[str | None, str]:
+def anchor(head: str, ref: str | None = None) -> tuple[str | None, str]:
     """Where the unreviewed range starts. From the newest journal entry on HEAD's history: a covered review — its
     head; any other decision (level 0, a failed review, a secret) — its base, so the unreviewed range keeps growing
-    and the level-0 debt adds up. Without the journal: the upstream (pushed commits are not looked at again), else
-    the parent of HEAD; None for a root commit."""
+    and the level-0 debt adds up. Without the journal: the upstream of the branch being looked at (ref, a local
+    ref from pre-push; else the current branch, only when head is HEAD — another branch's tip against HEAD's
+    upstream gives a wrong merge-base), else the parent of head; None for a root commit."""
     # the whole journal: a cap could skip the entry that starts the range and shrink it
     for e in reversed(journal()):
         if e.get("kind") == "accept":
@@ -560,7 +572,11 @@ def anchor(head: str) -> tuple[str | None, str]:
             return None, "journal"
         if isinstance(b, str) and is_ancestor(b, head):
             return b, "journal"
-    up = rev("@{upstream}")
+    if ref is not None:
+        # git takes <branch>@{upstream}, not refs/heads/<branch>@{upstream}; a tag or other ref has no upstream
+        up = rev(ref[len("refs/heads/"):] + "@{upstream}") if ref.startswith("refs/heads/") else None
+    else:
+        up = rev("@{upstream}") if head == rev("HEAD") else None
     if up:
         mb = git("merge-base", head, up, ok_codes=(0, 1)).strip()
         if mb:

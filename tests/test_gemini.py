@@ -63,6 +63,13 @@ URL = f"http://127.0.0.1:{srv.server_address[1]}"
 ENV = {k: v for k, v in os.environ.items() if not k.startswith(("CODEX_", "AGY_", "REVO_", "GEMINI_"))}
 ENV.update(HOME=os.path.join(W, "home"), XDG_CONFIG_HOME=os.path.join(W, "cfg"), XDG_STATE_HOME=os.path.join(W, "st"),
            REVO_LANG="ru", GEMINI_API_KEY="test-key-123", REVO_GEMINI_TEST_URL=URL, TMPDIR=W + "/")
+# the macOS keychain does not follow HOME: a stub security (no such item) keeps a real key of this machine out
+NOKEYCHAIN = os.path.join(W, "nokeychain")
+os.makedirs(NOKEYCHAIN)
+with open(os.path.join(NOKEYCHAIN, "security"), "w") as f:
+    f.write("#!/bin/sh\nexit 44\n")
+os.chmod(os.path.join(NOKEYCHAIN, "security"), 0o755)
+ENV["PATH"] = NOKEYCHAIN + os.pathsep + ENV["PATH"]
 os.makedirs(os.path.join(W, "cfg", "revolver"))
 os.makedirs(ENV["HOME"])
 CFG = os.path.join(W, "cfg", "revolver", "chain.json")
@@ -177,6 +184,12 @@ write("new.py", "NEW_FILE_MARKER = 1\n")
 rc, out, last = rv()
 ok("4 uncommitted: the new file is sent", rc == 0 and "NEW_FILE_MARKER" in sent() and "new.py" in sent(), out)
 os.remove(os.path.join(REPO, "new.py"))
+# only an untracked binary file: nothing to send, no paid request
+with open(os.path.join(REPO, "img.bin"), "wb") as f:
+    f.write(b"\x00\x01\x02" * 100)
+rc, out, last = rv()
+ok("4 uncommitted: only a binary file — no request, exit 1", rc == 1 and not REQS and "нечего отправить" in out, out)
+os.remove(os.path.join(REPO, "img.bin"))
 
 # 5. size: the full file does not fit — the diff alone; the diff does not fit — no request
 write("big.txt", "строка\n" * 120_000)   # ~1.5 MB
@@ -207,6 +220,21 @@ d = json.loads(out) if rc == 0 else {}
 ok("8 dry: argv is the request to the real API, a foreign test URL ignored",
    d.get("steps", [{}])[0].get("argv") ==
    ["POST", "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent"], out)
+# a leading zero in the port is still the local server (urllib connects to the same port): never the real API
+zero = URL.replace("127.0.0.1:", "127.0.0.1:0")
+rc, out, last = rv("dry", "--json", env=dict(ENV, REVO_GEMINI_TEST_URL=zero))
+d = json.loads(out) if rc == 0 else {}
+ok("8 dry: a port with a leading zero stays local",
+   (d.get("steps", [{}])[0].get("argv") or ["", ""])[1].startswith(zero + "/"), out)
+# a URL that starts like the local server but goes elsewhere (userinfo), or is not plainly 127.0.0.1:<port>
+for bad in ("http://127.0.0.1:80@example.com", "http://127.0.0.1:1@example.com:2", "http://127.0.0.1:1#@example.com",
+            "http://127.0.0.1:1?x=@example.com", "http://127.0.0.1.example.com:1", "https://127.0.0.1:1",
+            "http://127.0.0.1", "http://127.0.0.1:x"):
+    rc, out, last = rv("dry", "--json", env=dict(ENV, REVO_GEMINI_TEST_URL=bad))
+    d = json.loads(out) if rc == 0 else {}
+    ok(f"8 dry: {bad} is not the local server — the real API",
+       d.get("steps", [{}])[0].get("argv") ==
+       ["POST", "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent"], out)
 
 # 9. doctor and engines: the key instead of a CLI, never the key itself
 rc, out, last = rv("doctor", "--json")
@@ -217,15 +245,9 @@ ok("9 doctor: key:gemini ok from GEMINI_API_KEY", k and k[0]["ok"] and "GEMINI_A
 rc, out, last = rv("engines", "--json")
 e = [x for x in json.loads(out)["engines"] if x["name"] == "gemini"] if rc == 0 else []
 ok("9 engines --json: gemini installed, no path", e and e[0]["installed"] is True and e[0]["path"] is None, out)
-have_keychain = subprocess.run(["security", "find-generic-password", "-s", "revolver-gemini", "-a", "api-key"],
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0 \
-    if sys.platform == "darwin" else False
-if not have_keychain:
-    env = {k: v for k, v in ENV.items() if k != "GEMINI_API_KEY"}
-    rc, out, last = rv("HEAD", env=env)
-    ok("9 no key: exit 1, the hint, no request", rc == 1 and not REQS and "нет ключа Gemini API" in out, out)
-else:
-    print("skip 9 no key: the keychain has revolver-gemini")
+env = {k: v for k, v in ENV.items() if k != "GEMINI_API_KEY"}
+rc, out, last = rv("HEAD", env=env)
+ok("9 no key: exit 1, the hint, no request", rc == 1 and not REQS and "нет ключа Gemini API" in out, out)
 
 # 10. a fallback covers a failed Gemini API (any_fail), as for any other engine
 chain(dict(GEM, model="gemini-x"), {"id": "gem2", "engine": "gemini", "model": "gemini-y", "effort": "low",
@@ -285,7 +307,7 @@ with open(os.path.join(STUB, "gcloud"), "w") as f:
             '  *) exit 2;;\nesac\n')
 os.chmod(os.path.join(STUB, "gcloud"), 0o755)
 VENV = {k: v for k, v in ENV.items() if k not in ("GEMINI_API_KEY", "REVO_GEMINI_TEST_URL")}
-VENV.update(PATH=STUB + os.pathsep + os.environ["PATH"], REVO_VERTEX_TEST_URL=URL,
+VENV.update(PATH=STUB + os.pathsep + ENV["PATH"], REVO_VERTEX_TEST_URL=URL,
             GCLOUD_NOTOKEN=os.path.join(W, "no-token"))
 chain(dict(GEM, engine="vertex"))
 MODE.update(status=200, body=answer("Замечаний нет"))
@@ -295,6 +317,12 @@ ok("15 vertex: review through the project URL, bearer token and user project, no
    rc == 0 and r.get("path") == "/projects/p-test-123/locations/global/publishers/google/models/"
    "gemini-3.8-flash:generateContent" and r.get("auth") == "Bearer ya29.test-token"
    and r.get("uproj") == "p-test-123" and r.get("key") is None and "ya29" not in out, out)
+for bad in ("http://example.com:1", "http://127.0.0.1:80@example.com"):
+    rc, out, last = rv("dry", "--json", env=dict(VENV, REVO_VERTEX_TEST_URL=bad))
+    d = json.loads(out) if rc == 0 else {}
+    argv = d.get("steps", [{}])[0].get("argv") or ["", ""]
+    ok(f"15 vertex dry: {bad} is not the local server — the real API",
+       argv[0] == "POST" and argv[1].startswith("https://aiplatform.googleapis.com/") and "example" not in argv[1], out)
 rc, out, last = rv("HEAD", env=dict(VENV, REVO_VERTEX_PROJECT="evil.example.com/x"))
 ok("15 vertex: a project that is not a project id is refused, no request",
    rc == 1 and not REQS and "нет проекта Google Cloud" in out, out)

@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 REVO = os.path.join(ROOT, "revo")
@@ -177,6 +178,20 @@ ok("2 a review with exit 0 is recorded as covered", journal()[-1]["covered"] is 
 rc, out, _ = revo("--auto")
 ok("2 right after a review: nothing to review", rc == 0 and "новых коммитов нет" in out, out)
 
+# 2b. level 1 lowers effort to medium only where the model takes it (the provider's saved list)
+MODELS_JSON = os.path.join(W, "st", "revolver", "models.json")
+os.makedirs(os.path.dirname(MODELS_JSON), exist_ok=True)
+with open(MODELS_JSON, "w") as f:
+    json.dump({"codex": {"fetched_at": int(time.time()), "models": [{"id": "gpt-x", "efforts": ["low", "high"]}]}}, f)
+write("app2.py", "print(2)\n")
+commit("code for 2b", "app2.py")
+mode()
+rc, out, err = revo("--auto")
+ok("2b level 1 with a model without medium: its own effort (high), not medium",
+   rc == 0 and "уровень 1" in last(out) and 'model_reasoning_effort="high"' in calls()
+   and 'model_reasoning_effort="medium"' not in calls(), calls() + out + err)
+os.remove(MODELS_JSON)
+
 # 3. code: level 1; a big change of code: level 2 without --hard
 write("app.py", "print(1)\n")
 commit("code", "app.py")
@@ -284,6 +299,17 @@ write(".env", "X=1\n")
 commit("env", ".env")
 rc, out, _ = revo("level")
 ok("6 a .env file in a commit: exit 6", rc == 6 and ".env" in out, out)
+git("reset", "-q", "--hard", "HEAD~1")
+for p in (".netrc", "deploy/.pgpass", ".ssh/config", "conf/.aws/credentials"):
+    write(p, "machine x login y\n")
+    commit("secret file", p)
+    rc, out, _ = revo("level")
+    ok(f"6 {p} (a file the reviewers never read): exit 6", rc == 6 and p.rsplit("/", 1)[-1] in out, out)
+    git("reset", "-q", "--hard", "HEAD~1")
+write(".npmrc", "registry=https://registry.npmjs.org/\n")
+commit("npmrc", ".npmrc")
+rc, _, _ = revo("level")
+ok("6 a plain .npmrc is not a secret file", rc != 6)
 git("reset", "-q", "--hard", "HEAD~1")
 tok = "pass" + "word = \"" + "Zx81" * 5 + "\""
 write("s.py", tok + "\n")
@@ -564,6 +590,121 @@ git("clone", "-q", "--depth", "1", "file://" + REPO, shallow, cwd=W)
 p = subprocess.run([sys.executable, os.path.join(ROOT, "tests", "tty_run.py"), "y", REVO, "accept", "HEAD"],
                    cwd=shallow, env=ENV, capture_output=True, text=True)
 ok("12 accept in a shallow clone: refused", p.returncode == 2 and "shallow" in p.stdout, p.stdout)
+
+# 13. a first push of several level-0 commits (no journal, no upstream): the record keeps all of them in the debt
+new_repo("r13")
+for i in range(2):
+    write("notes.md", f"n{i}\n")
+    commit(f"note {i}", "notes.md")
+bare6 = os.path.join(W, "remote13.git")
+git("init", "-q", "--bare", bare6, cwd=W)
+git("remote", "add", "origin", bare6)
+revo("hook", "pre-push", "--yes")
+rc0, _, err0 = run("git", "push", "-q", "-u", "origin", "main", cwd=REPO)
+rec = [e for e in journal() if e.get("kind") == "push"]
+ok("13 first push of 3 level-0 commits (root + 2 notes): allowed, recorded from the root (base null)",
+   rc0 == 0 and rec and rec[-1]["base"] is None, (rc0, err0, rec))
+write("notes.md", "n2\n")
+commit("note 2", "notes.md")
+rc, d, _ = jrevo("level")
+ok("13 the next commit: the debt counts all 4, level 1",
+   d.get("level") == 1 and len(d.get("commits", [])) == 4 and any(r["code"] == "debt" for r in d.get("reasons", [])), d)
+rc, out, err = run("git", "push", "-q", "origin", "main", cwd=REPO)
+ok("13 and the push of it is refused (over the debt)", rc != 0 and "push остановлен" in err, err)
+
+# 14. a new executable file with a "note" extension is not level 0
+new_repo("r14")
+write("run.md", "#!/bin/sh\necho hi\n")
+os.chmod(os.path.join(REPO, "run.md"), 0o755)
+commit("script as a note", "run.md")
+rc, d, _ = jrevo("level")
+ok("14 a new executable run.md: level 1 (mode)",
+   d.get("level") == 1 and any(r["code"] == "mode" for r in d.get("reasons", [])), d)
+write("run.md", "#!/bin/sh\necho hi again\n")
+commit("edit the script note", "run.md")
+rc, d, _ = jrevo("level", "--base", "HEAD~1")
+ok("14 an edit of an already executable file, mode unchanged: still level 1 (mode) — commands added to a script",
+   d.get("level") == 1 and any(r["code"] == "mode" for r in d.get("reasons", [])), d)
+
+# 15. a root commit with code: --auto covers the commits after it, pre-push names the way out (revo accept)
+REPO = os.path.join(W, "r15")
+os.makedirs(REPO)
+git("init", "-q", "-b", "main")
+write("app.py", "print(1)\n")
+root15 = commit("root code", "app.py")
+write("app.py", "print(2)\n")
+commit("more code", "app.py")
+bare15 = os.path.join(W, "remote15.git")
+git("init", "-q", "--bare", bare15, cwd=W)
+git("remote", "add", "origin", bare15)
+revo("hook", "pre-push", "--yes")
+mode()
+rc, out, err = revo("--auto")
+rc2, out2, _ = revo("--auto")
+rc3, _, err3 = run("git", "push", "-q", "-u", "origin", "main", cwd=REPO)
+ok("15 root commit with code: --auto reviews after it, then nothing to review; push refused with revo accept <root>",
+   rc == 0 and "новых коммитов нет" in out2 and rc3 != 0 and f"revo accept {root15[:12]}" in err3, (out + err, err3))
+git("tag", "v0", root15)
+rc4, _, err4 = run("git", "push", "-q", "-u", "origin", "main", "v0", cwd=REPO)
+ok("15 main and a tag on the root pushed together: the hint is still there (--auto works on HEAD, not the tag)",
+   rc4 != 0 and f"revo accept {root15[:12]}" in err4, err4)
+git("checkout", "-q", "--orphan", "other")
+git("rm", "-q", "-rf", "--cached", ".")
+write("other.py", "print('other')\n")
+orphan = commit("orphan root", "other.py")
+git("checkout", "-q", "-f", "main")
+rc5, _, err5 = run("git", "push", "-q", "origin", "other", cwd=REPO)
+ok("15 push of a one-commit orphan branch from main: refused, no revo accept for a root outside HEAD's history",
+   rc5 != 0 and "push остановлен" in err5 and f"revo accept {orphan[:12]}" not in err5, err5)
+ok("15 ... and the hint says to switch to that branch (revo --auto reviews HEAD)",
+   "git switch other, затем revo --auto" in err5, err5)
+git("tag", "vo", orphan)
+rc7, _, err7 = run("git", "push", "-q", "origin", "vo", cwd=REPO)
+ok("15 a tag outside HEAD's history: the hint uses git switch --detach",
+   rc7 != 0 and f"git switch --detach {orphan[:12]}, затем revo --auto" in err7, err7)
+git("checkout", "-q", "other")
+mode()
+revo("--auto")
+rc6, _, err6 = run("git", "push", "-q", "origin", "other", cwd=REPO)
+git("checkout", "-q", "main")
+ok("15 after switching and revo --auto the orphan branch push goes through", rc6 == 0, err6)
+
+# 16. a single root commit with code: --auto can review it, so pre-push does not offer revo accept
+REPO = os.path.join(W, "r16")
+os.makedirs(REPO)
+git("init", "-q", "-b", "main")
+write("app.py", "print(1)\n")
+commit("only commit", "app.py")
+bare16 = os.path.join(W, "remote16.git")
+git("init", "-q", "--bare", bare16, cwd=W)
+git("remote", "add", "origin", bare16)
+revo("hook", "pre-push", "--yes")
+rc, _, err = run("git", "push", "-q", "-u", "origin", "main", cwd=REPO)
+ok("16 a single root commit: push refused, no revo accept hint (revo --auto reviews it)",
+   rc != 0 and "push остановлен" in err and "revo accept" not in err, err)
+mode()
+revo("--auto")
+rc, _, err = run("git", "push", "-q", "-u", "origin", "main", cwd=REPO)
+ok("16 after revo --auto the push goes through", rc == 0, err)
+
+# 17. a let-through push record does not send a reviewed commit to review again
+write("notes.md", "b\n")
+b17 = commit("note B", "notes.md")
+write("app.py", "print(2)\n")
+c17 = commit("code C", "app.py")
+mode()
+revo("--auto", "--base", b17)        # covers C only: B (level 0) stays uncovered
+write("notes.md", "d\n")
+commit("note D", "notes.md")
+rc, _, err = run("git", "push", "-q", "origin", "main", cwd=REPO)
+rc2, d, _ = jrevo("level")
+ok("17 push of B, C (reviewed), D: allowed; B stays in the debt (C may be reviewed again — never B dropped)",
+   rc == 0 and b17 in (d.get("commits") or []), (err, d))
+for x in ("e", "f"):
+    write("notes.md", f"{x}\n")
+    commit(f"note {x}", "notes.md")
+rc, _, err = run("git", "push", "-q", "origin", "main", cwd=REPO)
+ok("17 then two more notes: B, D, E, F is over the debt — push refused", rc != 0 and "push остановлен" in err, err)
 
 print(f"total: {PASS} ok, {FAIL} fail (test directory: {W})")
 sys.exit(1 if FAIL else 0)
