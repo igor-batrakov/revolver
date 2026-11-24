@@ -71,7 +71,7 @@ revo add <engine> <model> <effort>           append a new disabled fallback bloc
 revo apply [--check] < ops.json              edit the chain with operations (for GUIs, docs/json.md)
 revo status [--json] | reset [engine]        limits; reset
 revo engines [--json] | version [--json]     engines (efforts, models, CLI); version and JSON schemas
-revo models [--refresh] [--json]             model lists from the providers (fetched when older than a day or --refresh)
+revo models [--refresh] [--json]             model lists from the providers (fetched when older than a day, an hour if a chain model is missing, or --refresh)
 revo dry [target]                            who would be called and in which order, without running
 revo trust | untrust                         apply this repo's .revolver.json (until the file changes) / stop
 revo init [--yes]                            new chain from installed CLIs (model default; without --yes — preview)

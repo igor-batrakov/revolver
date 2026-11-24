@@ -433,5 +433,94 @@ with open(SAVED, "w") as f:
 rc, out, errs = revo("doctor", "--json")
 ok("11 a broken fetched_at: the record is dropped, doctor answers", js(out).get("ok") is True, out + errs)
 
+# 12. a list lacking a chain model is fetched again after an hour; a model reviewed with is not "new"
+rc, out, errs = revo("models", "--refresh", "--json")
+with open(CHAIN, "w") as f:
+    json.dump({"version": 1, "chain": [
+        {"id": "sol", "engine": "codex", "model": "gpt-missing", "effort": "high", "role": "required",
+         "takes_over": "-"}]}, f)
+rc, out, errs = revo("models", "--json")
+ok("12 a young list lacking the chain's model: fresh (younger than an hour)",
+   rc == 0 and js(out).get("engines", {}).get("codex", {}).get("status") == "fresh", out + errs)
+
+
+def age_codex(sec):
+    s = js(open(SAVED).read())
+    s["codex"]["fetched_at"] -= sec
+    with open(SAVED, "w") as f:
+        json.dump(s, f)
+
+
+age_codex(2 * 3600)
+rc, out, errs = revo("models", "--json")
+ok("12 a list older than an hour lacking the chain's model: fetched again",
+   rc == 0 and js(out).get("engines", {}).get("codex", {}).get("status") == "refreshed", out + errs)
+with open(CHAIN, "w") as f:
+    json.dump({"version": 1, "chain": [
+        {"id": "sol", "engine": "codex", "model": "gpt-7-nova", "effort": "medium", "role": "required",
+         "takes_over": "-"},
+        {"id": "off", "engine": "codex", "model": "gpt-missing", "effort": "high", "on": False}]}, f)
+age_codex(2 * 3600)
+rc, out, errs = revo("models", "--json")
+ok("12 only enabled blocks count: a disabled block's missing model does not fetch",
+   rc == 0 and js(out).get("engines", {}).get("codex", {}).get("status") == "fresh", out + errs)
+REVIEWED = os.path.join(W, "st", "revolver", "reviewed.json")
+with open(REVIEWED, "w") as f:
+    json.dump({"codex": ["gpt-7-nova", "bad name/x", 5], "nosuch": ["m"]}, f)
+rc, out, errs = revo("engines", "--json")
+c = {x["name"]: x for x in js(out).get("engines", [])}.get("codex", {})
+ok("12 a model a review passed with: still offered, no longer discovered",
+   rc == 0 and "gpt-7-nova" in c.get("models", []) and "gpt-7-nova" not in c.get("discovered", [])
+   and "gpt-8-plain" in c.get("discovered", []) and c.get("model_efforts", {}).get("gpt-7-nova") == ["medium"],
+   out + errs)
+rc, out, errs = revo("models", "--json")
+ok("12 models --json: discovered without the reviewed model",
+   "gpt-7-nova" not in js(out).get("engines", {}).get("codex", {}).get("discovered", ["gpt-7-nova"]), out + errs)
+with open(REVIEWED, "w") as f:
+    f.write("{broken")
+rc, out, errs = revo("engines", "--json")
+c = {x["name"]: x for x in js(out).get("engines", [])}.get("codex", {})
+ok("12 a broken reviewed.json: engines ok, the model is new again",
+   rc == 0 and "gpt-7-nova" in c.get("discovered", []), out + errs)
+with open(REVIEWED, "w") as f:
+    f.write("[" * 100000)
+rc, out, errs = revo("engines", "--json")
+ok("12 a too deeply nested reviewed.json: engines ok", rc == 0 and js(out).get("ok") is True, out + errs)
+s = js(open(SAVED).read())
+s["codex"].update(models=[], fetched_at=s["codex"]["fetched_at"] - 2 * 3600)
+with open(SAVED, "w") as f:
+    json.dump(s, f)
+rc, out, errs = revo("models", "--json")
+ok("12 an empty saved list older than an hour, the chain has a model: fetched again",
+   rc == 0 and js(out).get("engines", {}).get("codex", {}).get("status") == "refreshed", out + errs)
+with open(CHAIN, "w") as f:
+    json.dump({"version": 1, "chain": [
+        {"id": "vx", "engine": "vertex", "model": "gemini-4-argon", "effort": "high", "role": "required",
+         "takes_over": "-", "project": "pinned-proj-9"},
+        {"id": "vy", "engine": "vertex", "model": "gemini-elsewhere", "effort": "high", "role": "required",
+         "takes_over": "-", "project": "other-proj-1"}]}, f)
+rc, out, errs = revo("models", "--refresh", "--json")
+s = js(open(SAVED).read())
+s["vertex"]["fetched_at"] -= 2 * 3600
+with open(SAVED, "w") as f:
+    json.dump(s, f)
+rc, out, errs = revo("models", "--json")
+ok("12 vertex: a model of another project's block does not fetch the first project's list again",
+   rc == 0 and js(out).get("engines", {}).get("vertex", {}).get("status") == "fresh", out + errs)
+with open(CHAIN, "w") as f:
+    json.dump({"version": 1, "chain": [
+        {"id": "vx", "engine": "vertex", "model": "gemini-4-argon", "effort": "high", "role": "required",
+         "takes_over": "-", "project": "p-test-123"},
+        {"id": "vy", "engine": "vertex", "model": "gemini-elsewhere", "effort": "high", "role": "required",
+         "takes_over": "-"}]}, f)
+rc, out, errs = revo("models", "--refresh", "--json")
+s = js(open(SAVED).read())
+s["vertex"]["fetched_at"] -= 2 * 3600
+with open(SAVED, "w") as f:
+    json.dump(s, f)
+rc, out, errs = revo("models", "--json")
+ok("12 vertex: a block without a project resolving to the fetched one (gcloud's) counts: fetched again",
+   rc == 0 and js(out).get("engines", {}).get("vertex", {}).get("status") == "refreshed", out + errs)
+
 print(f"total: {PASS} ok, {FAIL} fail (test directory: {W})")
 sys.exit(1 if FAIL else 0)

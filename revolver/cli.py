@@ -37,7 +37,7 @@ revo add <engine> <model> <effort>           новый блок в конец, 
 revo apply [--check] < операции.json         правка цепочки операциями (для GUI, docs/json.md)
 revo status [--json] | reset [движок]        лимиты; сброс
 revo engines [--json] | version [--json]     движки (effort, модели, CLI); версия и схемы JSON
-revo models [--refresh] [--json]             списки моделей у провайдеров (старше суток или --refresh — заново)
+revo models [--refresh] [--json]             списки моделей у провайдеров (старше суток, без модели цепочки — старше часа, или --refresh — заново)
 revo dry [цель]                              кого и в каком порядке вызовет, без запуска
 revo trust | untrust                         применять .revolver.json этого репозитория (до правки файла) / нет
 revo init [--yes]                            новая цепочка из установленных CLI (модель default; без --yes — показать)
@@ -64,7 +64,7 @@ revo add <engine> <model> <effort>           append a new disabled fallback bloc
 revo apply [--check] < ops.json              edit the chain with operations (for GUIs, docs/json.md)
 revo status [--json] | reset [engine]        limits; reset
 revo engines [--json] | version [--json]     engines (efforts, models, CLI); version and JSON schemas
-revo models [--refresh] [--json]             model lists from the providers (fetched when older than a day or --refresh)
+revo models [--refresh] [--json]             model lists from the providers (fetched when older than a day, an hour if a chain model is missing, or --refresh)
 revo dry [target]                            who would be called and in which order, without running
 revo trust | untrust                         apply this repo's .revolver.json (until the file changes) / stop
 revo init [--yes]                            new chain from installed CLIs (model default; without --yes — preview)
@@ -1155,7 +1155,12 @@ def cmd_models(rest: list[str], as_json: bool) -> int:
     for b in sorted(chain_blocks, key=lambda b: not b.get("on", True)):
         if b.get("engine") not in pinned:
             pinned[b.get("engine")] = b.get("project")
-    res = models.refresh(force, lambda name: find_cli(name, fixed=False), pinned)
+    # (model, project) of the enabled blocks: a saved list lacking one is fetched again sooner (models.RECHECK)
+    wanted = {}
+    for b in chain_blocks:
+        if b.get("on", True) and isinstance(b.get("model"), str):
+            wanted.setdefault(b.get("engine"), []).append((b["model"], b.get("project")))
+    res = models.refresh(force, lambda name: find_cli(name, fixed=False), pinned, wanted=wanted)
     saved = models.load()
     rows = {}
     for name, r in res.items():

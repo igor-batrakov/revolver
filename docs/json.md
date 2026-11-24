@@ -164,8 +164,9 @@ contains CLI output (`tests/test_revo.sh` 45). `seen_at` is `null` for `legacy`.
   output lines and may differ (`Claude`, `Gemini Vertex`).
 - `models` are known models for a drop-down; the first one is `default`: no model flag is passed and the CLI uses
   its own. With `custom_model` true, any name matching `model_pattern` may be entered. The built-in models come
-  first, then those found by `revo models` and not built in: they are also listed in `discovered` (the provider
-  offers them, revo has not reviewed with them yet). Once a non-empty list is fetched, a built-in model missing from
+  first, then those found by `revo models` and not built in. Of these, `discovered` lists the ones no review has
+  passed with on this machine yet (revo records the model of every review that passed in
+  `~/.local/state/revolver/reviewed.json`; a model leaves `discovered` after its first review). Once a non-empty list is fetched, a built-in model missing from
   it is left out of `models`. A `codex` model whose efforts the provider lists, none of them in `efforts`, is in
   `unusable` instead of `models` and `model_efforts`: a review always passes an effort, so it cannot be used, and a
   write with it gets `invalid_effort`; a client typing a model by hand checks `unusable` before offering
@@ -201,7 +202,8 @@ contains CLI output (`tests/test_revo.sh` 45). `seen_at` is `null` for `legacy`.
 
 Fetches the model lists from the providers and saves them for `engines` (`~/.local/state/revolver/models.json`).
 Without `--refresh` only the lists older than a day (or never fetched, or for `vertex` fetched for another project
-than a review would go to now: the block's, `REVO_VERTEX_PROJECT`, gcloud's) are fetched; a GUI may call it when its model
+than a review would go to now: the block's, `REVO_VERTEX_PROJECT`, gcloud's, or older than an hour and lacking the
+model of an enabled block of the chain, for `vertex` a block of the project fetched: a provider may hand out a stale list) are fetched; a GUI may call it when its model
 picker opens. It goes to the network and runs the engine CLI, so it can take tens of seconds.
 
 ```json
@@ -212,7 +214,7 @@ picker opens. It goes to the network and runs the engine CLI, so it can take ten
                         "error": {"code": "not_ready", "message": "no Gemini API key: …"}}}}
 ```
 
-- `status`: `refreshed`, `fresh` (younger than a day, not fetched), `failed` (the saved list is kept; `error.code`
+- `status`: `refreshed`, `fresh` (young enough by the rules above, not fetched), `failed` (the saved list is kept; `error.code`
   is `no_answer`, `network`, `bad_answer` or `http_<status>`), `skipped` (`not_ready`: no CLI in `PATH`, no key,
   no gcloud). Exit code 0 in all these cases; `usage` for unknown arguments.
 - Sources, none of which calls a model or is billed: `codex` — `model/list` of `codex app-server` (hidden models

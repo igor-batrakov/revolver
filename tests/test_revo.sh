@@ -121,6 +121,10 @@ setm ok ok ok; clear_state; r
 ok "1 exit 0, Codex review" '[ $RC -eq 0 ] && [ "$(last)" = "[codex-review: модель gpt-6.1-sol, effort max]" ]'
 ok "1 one call: sol + max, no astra" '[ "$(grep -c "^codex" "$LOG")" -eq 1 ] && grep -q "gpt-6.1-sol" "$LOG" && grep -q "\"max\"" "$LOG" && ! grep -q astra "$LOG"'
 ok "1 agy and claude not called" '! grep -qE "^(agy|claude)" "$LOG"'
+ok "1 the model of the passed review is recorded (no longer new in pickers)" 'python3 -c "import json,sys; sys.exit(0 if json.load(open(sys.argv[1])) == {\"codex\": [\"gpt-6.1-sol\"]} else 1)" "$W/xdg/state/revolver/reviewed.json"'
+python3 -c 'import sys; open(sys.argv[1], "w").write("[" * 100000)' "$W/xdg/state/revolver/reviewed.json"
+setm ok ok ok; clear_state; r
+ok "1 an unreadable reviewed.json does not lose the review" '[ $RC -eq 0 ] && [ "$(last)" = "[codex-review: модель gpt-6.1-sol, effort max]" ]'
 
 # 2. Codex limit -> Gemini flash-high, Fable not called, state <= 30 min
 setm limit ok ok; clear_state; r

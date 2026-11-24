@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 
-from . import state
+from . import models, state
 from .config import Block
 from .engines.base import DEFAULT_MODEL, Result, say
 from .i18n import tr
@@ -228,6 +228,10 @@ def _attempt(b: Block, target: Target, ctx: Ctx, sh: _Shared) -> Attempt:
         return Attempt(b, "skipped-limit", until=till)
     res = b.mod.run(b, target, ctx)
     if res.ok:
+        try:
+            models.mark_reviewed(b.engine, b.model)   # the model stops being "new" in model pickers
+        except Exception:
+            pass   # a hint for pickers only: never a reason to lose the review
         return Attempt(b, "ok", res.rc, result=res)
     if res.kind == "limit":
         with sh.lock:
