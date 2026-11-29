@@ -15,8 +15,10 @@ import importlib.util
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -46,7 +48,16 @@ KEY_ENV = "GEMINI_API_KEY"
 KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT = "revolver-gemini", "api-key"
 SIZE_LIMIT = 600_000          # bytes of context (rules, diff, files) in one request
 RULES_LIMIT = 60_000          # AGENTS.md beyond this is cut
-TIMEOUT = 900                 # seconds for one request
+TIMEOUT = 900                 # seconds for one block: the first request and its single retry together
+# HTTP 429 is retried once: on Vertex it means the shared pool is busy (Dynamic Shared Quota), it is refused before the
+# model runs (no double billing), and a minute later the request often goes through. Nothing else is retried: a 503
+# may come after billed thinking, and a gcloud token could expire during a long pause.
+RETRY_DEFAULT_S = 60          # pause when Retry-After is absent or not a positive number of seconds
+RETRY_MAX_S = 120             # Retry-After is capped at this
+RETRY_MIN_LEFT_S = 60         # no retry when less than this would be left for the second request
+# tests only: a factor for the time actually slept (0 — no wait); the pause itself, its message and the budget check
+# stay as computed. Honoured only for the local test server (the endpoint is 127.0.0.1)
+RETRY_TEST_ENV = "REVO_GEMINI_TEST_SLEEP_FACTOR"
 # auto.exclude never hides code: these extensions (and any file starting with #!) are always sent. Minified bundles
 # and source maps are the generated exception
 CODE_EXT = (".py", ".pyw", ".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".tsx", ".jsx", ".vue", ".svelte", ".sh",
@@ -425,6 +436,80 @@ def _opener(local: bool):
     return urllib.request.build_opener(*handlers)
 
 
+def usage_tokens(data) -> dict:
+    """Token counts from usageMetadata; missing or malformed counts are 0, no metadata at all — {}."""
+    u = data.get("usageMetadata") if isinstance(data, dict) else None
+    if not isinstance(u, dict):
+        return {}
+
+    def n(k: str) -> int:
+        v = u.get(k)
+        return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else 0
+    return {"prompt": n("promptTokenCount"), "candidates": n("candidatesTokenCount"),
+            "thoughts": n("thoughtsTokenCount"), "total": n("totalTokenCount")}
+
+
+def retry_pause(retry_after: str | None) -> int:
+    """Seconds to wait before retrying a 429: Retry-After as whole seconds from 1, capped at RETRY_MAX_S; absent,
+    zero, negative or an HTTP date — RETRY_DEFAULT_S."""
+    try:
+        ra = int(str(retry_after).strip())
+    except ValueError:
+        return RETRY_DEFAULT_S
+    return min(ra, RETRY_MAX_S) if ra >= 1 else RETRY_DEFAULT_S
+
+
+def retry_wait(retry_after: str | None, left: float) -> int | None:
+    """The pause before the single retry, or None when the block's remaining budget (left seconds) would leave less
+    than RETRY_MIN_LEFT_S for the second request. Checked before sleeping, not after."""
+    pause = retry_pause(retry_after)
+    return pause if left - pause >= RETRY_MIN_LEFT_S else None
+
+
+def _sleep(seconds: float, local: bool) -> None:
+    if local and os.environ.get(RETRY_TEST_ENV):
+        try:
+            seconds *= max(0.0, float(os.environ[RETRY_TEST_ENV]))
+        except ValueError:
+            pass
+    time.sleep(seconds)
+
+
+class BudgetSpent(TimeoutError):
+    """The block's time budget (TIMEOUT) ran out while the answer was being read."""
+
+
+def _read(resp, deadline: float) -> bytes:
+    """The whole body, but not past the deadline: the urlopen timeout bounds each socket operation, not the request,
+    so an answer trickling in small pieces could outlast the block's budget. read1 makes at most one socket read (read
+would loop until it has the whole amount), and each one gets the time left."""
+    out = []
+    while True:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise BudgetSpent()
+        # looked up before each read: http.client drops fp once the body is read to its length. Absent (another
+        # response type) — the per-chunk deadline check alone
+        sock = getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None)
+        if sock is not None:
+            sock.settimeout(left)
+        try:
+            chunk = resp.read1(65536)
+        except (TimeoutError, socket.timeout):
+            if deadline - time.monotonic() <= 0.05:   # the socket timeout was the time left: the budget ran out
+                raise BudgetSpent() from None
+            raise
+        if not chunk:
+            # read1 ends quietly at an early EOF, unlike read(): a body short of its Content-Length is cut off
+            if getattr(resp, "length", None):
+                raise http.client.IncompleteRead(b"".join(out), resp.length)
+            # the last read1 of a chunked answer may read several trailer lines in a row
+            if time.monotonic() > deadline:
+                raise BudgetSpent()
+            return b"".join(out)
+        out.append(chunk)
+
+
 def _fail(block, ctx, rc: int, why: str, raw: str = "") -> Result:
     say(ctx.prefix, tr(f"{model_name(block)} — нет ревью: ", f"{model_name(block)} — no review: ") + why)
     return Result(ok=False, rc=rc, raw=raw or why, kind="fail")
@@ -480,37 +565,69 @@ def review(block, target: Target, ctx, endpoint: str, auth: dict, local: bool) -
                            f"{model_name(block)}: adversarial review by the prompt, the API has no mode for it"))
     req = {"contents": [{"role": "user", "parts": [{"text": task(target) + "\n\n" + body}]}],
            "generationConfig": {"thinkingConfig": {"thinkingLevel": block.effort}}}
-    r = urllib.request.Request(endpoint, data=json.dumps(req).encode(), method="POST",
-                               headers={"Content-Type": "application/json", **auth})
-    try:
-        with _opener(local).open(r, timeout=TIMEOUT) as resp:
-            raw = resp.read().decode("utf-8", "replace")
-    except urllib.error.HTTPError as e:
+    data = json.dumps(req).encode()
+    tried: list = []   # the outcome of each HTTP attempt: a status code or "network" / "timeout" / "cut"
+
+    tokens: dict = {}
+
+    def fail(why: str, raw: str = "") -> Result:
+        res = _fail(block, ctx, 1, why, raw)
+        res.http_attempts, res.tokens = tried, tokens
+        return res
+
+    deadline = time.monotonic() + TIMEOUT
+    while True:
+        r = urllib.request.Request(endpoint, data=data, method="POST",
+                                   headers={"Content-Type": "application/json", **auth})
         try:
-            msg = e.read().decode("utf-8", "replace")
-        except (http.client.HTTPException, OSError):
-            msg = ""   # the error body was cut off: the status alone
-        try:
-            err = json.loads(msg).get("error") or {}
-            msg = f"{err.get('status', '')} {err.get('message', '')}".strip() or msg
-        except (ValueError, AttributeError):
-            pass
-        # 429 (quota) is a plain failure, as for agy: no limit record, so no available() probe is needed
-        return _fail(block, ctx, 1, f"HTTP {e.code}: {head_bytes(msg, 300)}", msg)
-    except (urllib.error.URLError, OSError) as e:
-        return _fail(block, ctx, 1, tr(f"сеть: {e}", f"network: {e}"))
-    except http.client.HTTPException as e:
-        # IncompleteRead and the like: the answer was cut off mid-way. A plain engine failure, so the chain goes on
-        # to its fallback instead of the whole run crashing (and losing the other required reviews)
-        return _fail(block, ctx, 1, tr(f"ответ оборван: {type(e).__name__}",
-                                       f"the answer was cut off: {type(e).__name__}"))
+            with _opener(local).open(r, timeout=max(1.0, deadline - time.monotonic())) as resp:
+                raw = _read(resp, deadline).decode("utf-8", "replace")
+                tried.append(resp.status)
+            break
+        except urllib.error.HTTPError as e:
+            tried.append(e.code)
+            try:
+                msg = e.read().decode("utf-8", "replace")
+            except (http.client.HTTPException, OSError):
+                msg = ""   # the error body was cut off: the status alone
+            retry_after = e.headers.get("Retry-After") if e.headers else None
+            e.close()   # do not hold the socket through the pause
+            try:
+                err = json.loads(msg).get("error") or {}
+                msg = f"{err.get('status', '')} {err.get('message', '')}".strip() or msg
+            except (ValueError, AttributeError):
+                pass
+            wait = (retry_wait(retry_after, deadline - time.monotonic())
+                    if e.code == 429 and len(tried) == 1 else None)
+            if wait is not None:
+                say(ctx.prefix, tr(f"{model_name(block)}: HTTP 429 — повтор через {wait} с",
+                                   f"{model_name(block)}: HTTP 429 — retrying in {wait} s"))
+                _sleep(wait, local)
+                continue
+            # 429 is not a limit record, as for agy: no available() probe is needed
+            return fail(f"HTTP {e.code}: {head_bytes(msg, 300)}", msg)
+        except BudgetSpent:
+            tried.append("timeout")
+            return fail(tr(f"время блока вышло ({TIMEOUT} с)", f"the block's time ran out ({TIMEOUT} s)"))
+        except (urllib.error.URLError, OSError) as e:
+            # socket.timeout is TimeoutError only from Python 3.10; urllib wraps a connect timeout in URLError
+            timeout = (TimeoutError, socket.timeout)
+            tried.append("timeout" if isinstance(e, timeout) or isinstance(getattr(e, "reason", None), timeout)
+                         else "network")
+            return fail(tr(f"сеть: {e}", f"network: {e}"))
+        except http.client.HTTPException as e:
+            # IncompleteRead and the like: the answer was cut off mid-way. A plain engine failure, so the chain goes
+            # on to its fallback instead of the whole run crashing (and losing the other required reviews)
+            tried.append("cut")
+            return fail(tr(f"ответ оборван: {type(e).__name__}", f"the answer was cut off: {type(e).__name__}"))
     try:
-        text, why = _answer(json.loads(raw))
+        data = json.loads(raw)
+        tokens.update(usage_tokens(data))
+        text, why = _answer(data)
     except (ValueError, AttributeError):
         text, why = None, tr("ответ не JSON", "the answer is not JSON")
     if text is None:
-        return _fail(block, ctx, 1, why, raw)
+        return fail(why, raw)
     if not REVIEW_FORMAT.search(text):
-        return _fail(block, ctx, 1, tr("ответ без формата ревью: ", "answer without the review format: ")
-                     + head_bytes(text, 300), text)
-    return Result(ok=True, rc=0, raw=text, text=text)
+        return fail(tr("ответ без формата ревью: ", "answer without the review format: ") + head_bytes(text, 300), text)
+    return Result(ok=True, rc=0, raw=text, text=text, http_attempts=tried, tokens=tokens)

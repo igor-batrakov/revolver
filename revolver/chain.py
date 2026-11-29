@@ -3,6 +3,7 @@ that gave no review runs for it when its takes_over condition holds (docs/SPEC-s
 from __future__ import annotations
 
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -23,6 +24,8 @@ class Ctx:
     # gemini/vertex context: paths not sent (auto.exclude) and paths never excluded (force2 + min1)
     exclude: tuple = ()
     keep: tuple = ()
+    # seconds one codex or claude run may take (review_timeout_min); None — no limit
+    review_timeout: int | None = None
 
 
 @dataclass
@@ -32,6 +35,7 @@ class Attempt:
     rc: int | None = None
     until: int | None = None
     result: Result | None = None
+    duration: float | None = None   # seconds the engine ran (None: not started — skipped for a limit)
 
 
 @dataclass
@@ -226,13 +230,15 @@ def _attempt(b: Block, target: Target, ctx: Ctx, sh: _Shared) -> Attempt:
         say(ctx.prefix, tr(f"{b.mod.DISPLAY} в лимите до {fmt_till(till)} — {b.full_model()} пропущен",
                            f"{b.mod.DISPLAY} limited until {fmt_till(till)} — {b.full_model()} skipped"))
         return Attempt(b, "skipped-limit", until=till)
+    started = time.monotonic()
     res = b.mod.run(b, target, ctx)
+    took = time.monotonic() - started
     if res.ok:
         try:
             models.mark_reviewed(b.engine, b.model)   # the model stops being "new" in model pickers
         except Exception:
             pass   # a hint for pickers only: never a reason to lose the review
-        return Attempt(b, "ok", res.rc, result=res)
+        return Attempt(b, "ok", res.rc, result=res, duration=took)
     if res.kind == "limit":
         with sh.lock:
             sh.probed[b.engine] = None   # the server said "lifted" but the call hit the limit: trust the call
@@ -242,7 +248,7 @@ def _attempt(b: Block, target: Target, ctx: Ctx, sh: _Shared) -> Attempt:
             state.set_limit(b.engine, res.until, tr(f"{b.full_model()}: сброс {reset}", f"{b.full_model()}: resets {reset}"))
             say(ctx.prefix, tr(f"{b.mod.DISPLAY} в лимите (сброс {reset}) — не вызывается до {fmt_till(res.until)}",
                                f"{b.mod.DISPLAY} limited (resets {reset}) — not called until {fmt_till(res.until)}"))
-    return Attempt(b, res.kind, res.rc, until=res.until, result=res)
+    return Attempt(b, res.kind, res.rc, until=res.until, result=res, duration=took)
 
 
 def _key(b: Block) -> tuple:

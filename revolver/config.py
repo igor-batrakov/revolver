@@ -51,12 +51,15 @@ DEFAULTS = {
     # reviewers in parallel with the main one; not supported yet
     "second": [],
     "limit_max_wait_min": 30,
+    # the longest one codex or claude review may run before its process group is killed and a fallback takes over
+    "review_timeout_min": 30,
     # how many review runs an agent makes per commit before writing down the remaining findings and committing.
     # revo does not repeat reviews itself: the agent's rules read the number (revo rounds)
     "review_rounds": 2,
     "missing_review": "ask",
 }
 ROUNDS_MAX = 20
+REVIEW_TIMEOUT_MAX = 240   # minutes
 # revo --auto: review level rules (docs/SPEC-stage4-auto.md §2). Not part of DEFAULTS: they are not chain settings,
 # and revo ls / apply keep showing and comparing the chain config as before. A path pattern without "/" matches any
 # path component (a directory or the file name), one with "/" the whole path; case-insensitive.
@@ -332,6 +335,11 @@ def validate(data: dict, where: str | None = None) -> dict:
     if not isinstance(w, int) or isinstance(w, bool) or w < 1:
         raise ConfigError(tr(f"{where}: limit_max_wait_min — целое число минут ≥ 1", f"{where}: limit_max_wait_min — whole minutes ≥ 1"), "invalid_value",
                           field="limit_max_wait_min", value=w)
+    t = data.get("review_timeout_min", 30)
+    if not isinstance(t, int) or isinstance(t, bool) or not 1 <= t <= REVIEW_TIMEOUT_MAX:
+        raise ConfigError(tr(f"{where}: review_timeout_min — целое число минут от 1 до {REVIEW_TIMEOUT_MAX}",
+                             f"{where}: review_timeout_min — whole minutes from 1 to {REVIEW_TIMEOUT_MAX}"),
+                          "invalid_value", field="review_timeout_min", value=t)
     if data.get("lang", "en") not in LANGS:
         raise ConfigError(tr(f"{where}: lang — {' или '.join(LANGS)}", f"{where}: lang — {' or '.join(LANGS)}"), "invalid_value", field="lang", value=data.get("lang"))
     lf = data.get("legacy_codex_limit_file")
@@ -452,6 +460,10 @@ class Loaded:
     @property
     def limit_max_wait(self) -> int:
         return int(self.data.get("limit_max_wait_min", 30)) * 60
+
+    @property
+    def review_timeout(self) -> int:
+        return int(self.data.get("review_timeout_min", 30)) * 60
 
 
 def _with_global(raw: bytes | None) -> dict:
@@ -590,7 +602,7 @@ def trust(p: str, on: bool = True, raw: bytes | None = None) -> dict:
 
 LOCK_WAIT = 3   # s; well below a GUI's process timeout (8 s): the user sees "busy" rather than "timeout"
 EDITABLE = ("on", "model", "effort", "takes_over", "role", "project")
-SETTINGS = ("review_rounds", "lang", "missing_review")   # top-level fields that apply edits (settings)
+SETTINGS = ("review_rounds", "lang", "missing_review", "review_timeout_min")   # top-level fields that apply edits (settings)
 
 
 def config_rev(raw: bytes | None) -> str:

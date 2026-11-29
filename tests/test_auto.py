@@ -37,6 +37,8 @@ if [ "$(cat {W}/{name}.mode 2>/dev/null)" = fail ]; then echo "stream error"; ex
 if [ "$(cat {W}/{name}.mode 2>/dev/null)" = move ]; then git commit -q --allow-empty -m moved; fi
 # another session switches to a branch without the reviewed commit
 if [ "$(cat {W}/{name}.mode 2>/dev/null)" = switch ]; then git checkout -q -b side HEAD~1; fi
+# the stock codex review format: findings as "- [P2] …" after the last "codex" line
+if [ "$(cat {W}/{name}.mode 2>/dev/null)" = p2 ]; then printf 'codex\n- [P2] Off by one — a.py:1\n'; exit 0; fi
 echo "Замечаний нет ({name})"
 """)
     os.chmod(os.path.join(STUB, name), 0o755)
@@ -175,6 +177,13 @@ ok("2 --auto level 1: codex with effort medium against the anchor, 1 round",
    rc == 0 and f"--base {anchor}" in calls() and 'model_reasoning_effort="medium"' in calls()
    and "уровень 1" in last(out) and "прогонов: 1" in last(out), calls() + out + err)
 ok("2 a review with exit 0 is recorded as covered", journal()[-1]["covered"] is True and journal()[-1]["exit"] == 0)
+bl = journal()[-1].get("blocks") or [{}]
+ok("2 the record carries the block telemetry, no review text",
+   len(bl) == 1 and bl[0].get("engine") == "codex" and bl[0].get("outcome") == "ok" and bl[0].get("effort") == "medium"
+   and isinstance(bl[0].get("duration_s"), (int, float)) and bl[0].get("verdict") in ("clean", "issues", "unknown")
+   and "text" not in bl[0] and "head_moved" not in journal()[-1], journal()[-1])
+lvl0 = [e for e in journal() if e.get("level") == 0]
+ok("2 level-0 records have no blocks", lvl0 and all("blocks" not in e for e in lvl0), lvl0)
 rc, out, _ = revo("--auto")
 ok("2 right after a review: nothing to review", rc == 0 and "новых коммитов нет" in out, out)
 
@@ -360,6 +369,9 @@ mode(codex="switch")
 rc, out, err = revo("--auto")
 ok("6 HEAD switched during the review: exit 1, not covered",
    rc == 1 and "HEAD сменился" in err and journal()[-1]["covered"] is False, out + err)
+ok("6 the record says head_moved and keeps the final exit 1",
+   journal()[-1].get("head_moved") is True and journal()[-1]["exit"] == 1 and journal()[-1].get("blocks"),
+   journal()[-1])
 git("checkout", "-q", branch)
 git("branch", "-q", "-D", "side")
 mode()
@@ -412,6 +424,18 @@ mode(codex="fail", claude="fail")
 chain([CODEX, CLAUDE_FB])
 rc, out, err = revo("--auto")
 ok("9 no review: exit 1, not covered", rc == 1 and journal()[-1]["covered"] is False, out + err)
+ok("9 a run without a review is recorded with its failed blocks",
+   [b.get("outcome") for b in journal()[-1].get("blocks", [])] == ["fail", "fail"], journal()[-1])
+rc, d, _ = jrevo("stats")
+m = {x["engine"]: x for x in d.get("models", [])}
+ok("9 revo stats --json: this repository, runs by level, failures per model",
+   rc == 0 and d.get("ok") is True and d.get("scope") == "repo" and d.get("runs") == 2
+   and d.get("reviews") == {"complete": 1, "partial": 0, "none": 1} and m.get("codex", {}).get("fail") == 1
+   and m.get("codex", {}).get("ok") == 1 and m.get("claude", {}).get("fail") == 1, d)
+rc, out, err = revo("stats", "--days", "0")
+ok("9 revo stats --days 0: usage error", rc == 2, out + err)
+rc, out, err = revo("stats", "--all")
+ok("9 revo stats --all: every repository's journal", rc == 0 and "все репозитории" in out, out + err)
 rc, d, _ = jrevo("level")
 ok("9 after a failed review the range still starts at the last covered commit", len(d.get("commits", [])) == 1, d)
 
@@ -705,6 +729,19 @@ for x in ("e", "f"):
     commit(f"note {x}", "notes.md")
 rc, _, err = run("git", "push", "-q", "origin", "main", cwd=REPO)
 ok("17 then two more notes: B, D, E, F is over the debt — push refused", rc != 0 and "push остановлен" in err, err)
+
+# 18. a codex finding in its stock format ("- [P2] …") counts as an issue in the journal and in revo stats
+new_repo("r18")
+chain([CODEX])
+write("a.py", "x = 1\n")
+commit("code", "a.py")
+mode(codex="p2")
+rc, out, err = revo("--auto")
+rc2, d, _ = jrevo("stats")
+ok("18 a codex finding in its stock format is an issue in the journal and in stats",
+   rc == 0 and (journal()[-1].get("blocks") or [{}])[0].get("verdict") == "issues"
+   and d.get("level1") == {"reviews": 1, "issues": 1}, (out, err, journal()[-1:], d.get("level1")))
+mode()
 
 print(f"total: {PASS} ok, {FAIL} fail (test directory: {W})")
 sys.exit(1 if FAIL else 0)

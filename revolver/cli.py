@@ -7,15 +7,18 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
+import threading
 import time
 import traceback
 
-from . import __version__, auto, chain, config, githook, hooks, models, rule, state
+from . import __version__, auto, chain, config, githook, hooks, models, rule, state, stats
 from .config import Block, ConfigError
 from .engines import ENGINES, agy, claude
-from .engines.base import DEFAULT_MODEL, NO_ISSUES
+from .engines import base
+from .engines.base import DEFAULT_MODEL, NO_ISSUES, kill_reviewers
 from .i18n import tr
 from .target import Target, parse
 
@@ -42,6 +45,7 @@ revo dry [цель]                              кого и в каком по�
 revo trust | untrust                         применять .revolver.json этого репозитория (до правки файла) / нет
 revo init [--yes]                            новая цепочка из установленных CLI (модель default; без --yes — показать)
 revo rounds [N]                              сколько прогонов ревью на коммит (умолч. 2): показать / задать
+revo stats [--json] [--days N] [--all]       ревью по журналу --auto: уровни, модели, отказы, 429, время, токены
 revo missing [ask|note]                      обязательный без ревью: ждать вашего решения / коммит с примечанием
 revo doctor [--json]                         готова ли цепочка: конфиг, CLI, хуки ревьюеров (1 — есть проблемы)
 revo hook install [--yes]                    хук ревью agy (agy отключён) в ~/.gemini/config/hooks.json (без --yes — показать)
@@ -69,6 +73,7 @@ revo dry [target]                            who would be called and in which or
 revo trust | untrust                         apply this repo's .revolver.json (until the file changes) / stop
 revo init [--yes]                            new chain from installed CLIs (model default; without --yes — preview)
 revo rounds [N]                              review rounds per commit (default 2): show / set
+revo stats [--json] [--days N] [--all]       reviews from the --auto journal: levels, models, failures, 429, time, tokens
 revo missing [ask|note]                      required block without a review: the commit waits / commit with a note
 revo doctor [--json]                         is the chain ready: config, CLIs, reviewer hooks (1 — problems)
 revo hook install [--yes]                    agy review hook (agy is disabled) in ~/.gemini/config/hooks.json (without --yes — preview)
@@ -79,8 +84,8 @@ Language: REVO_LANG=ru|en > lang in chain.json > LANG. Exit codes: 0 — a revie
 
 SUBCOMMANDS = {"ls", "on", "off", "up", "down", "set", "add", "apply", "status", "reset", "engines", "version",
                "dry", "trust", "untrust", "doctor", "hook", "rounds", "missing", "init", "help", "level", "pre-push",
-               "rule", "accept", "models"}
-JSON_CMDS = {"ls", "status", "engines", "version", "dry", "doctor", "apply", "level", "models"}
+               "rule", "accept", "models", "stats"}
+JSON_CMDS = {"ls", "status", "engines", "version", "dry", "doctor", "apply", "level", "models", "stats"}
 # schema of every --json (docs/json.md): compatible new fields keep the number. 2: required and fallback blocks
 # (several reviews per run), apply add/remove
 SCHEMA = 2
@@ -124,14 +129,20 @@ def fail(prefix: str, e: ConfigError, as_json: bool) -> int:
 
 
 ISSUE = re.compile(r"^[ \t*#>-]*(\d+)[.)]\s+(.+)$", re.M)
+# the stock `codex review` lists findings as "- [P2] title — path:lines", not numbered
+CODEX_FINDING = re.compile(r"^[ \t]*[-*][ \t]+\[P\d\]", re.M)
+
+
+def review_verdict(text: str) -> str:
+    """issues — a numbered finding; clean — «Замечаний нет»/"No issues found" and no findings; unknown — neither.
+    One rule for --json and the journal (revo stats)."""
+    return "issues" if ISSUE.search(text) else ("clean" if NO_ISSUES.search(text) else "unknown")
 
 
 def _review_json(win: chain.Attempt | None) -> dict:
     text = win.result.text if win else ""
     issues = [m.group(2).strip() for m in ISSUE.finditer(text)] if win else []
-    verdict = None
-    if win:
-        verdict = "issues" if issues else ("clean" if NO_ISSUES.search(text) else "unknown")
+    verdict = review_verdict(text) if win else None
     return {"reviewer": ({**config.block_dict(win.block), "full_model": win.block.full_model()} if win else None),
             "verdict": verdict, "issues": issues, "review": text, "log": win.result.log if win else None}
 
@@ -160,7 +171,8 @@ def run_json(run: chain.Run, target: Target, code: int, prefix: str, missing_rev
 
 def review_ctx(prefix: str, loaded) -> chain.Ctx:
     r = loaded.auto
-    return chain.Ctx(prefix, loaded.limit_max_wait, exclude=tuple(r["exclude"]), keep=tuple(r["force2"] + r["min1"]))
+    return chain.Ctx(prefix, loaded.limit_max_wait, exclude=tuple(r["exclude"]), keep=tuple(r["force2"] + r["min1"]),
+                     review_timeout=loaded.review_timeout)
 
 
 def missing_tail(missing_review: str) -> str:
@@ -313,6 +325,26 @@ def light_chain(blocks: list[Block]) -> list[Block]:
     return out
 
 
+def blocks_summary(run: chain.Run) -> list[dict]:
+    """Telemetry of one review for the journal (revo stats): who ran, how it ended, how long, tokens. No review
+    text: the journal is never trimmed and may outlive the repository."""
+    out = []
+    for at in run.attempts:
+        r = at.result
+        verdict = None
+        if at.outcome == "ok" and r is not None:
+            verdict = review_verdict(r.text or "")
+            # journal only: --json keeps its documented verdict; for stats a codex finding is a finding
+            if verdict != "issues" and CODEX_FINDING.search(r.text or ""):
+                verdict = "issues"
+        out.append({"id": at.block.id, "engine": at.block.engine, "model": at.block.full_model(),
+                    "effort": at.block.effort, "outcome": at.outcome, "too_big": bool(r and r.too_big),
+                    "duration_s": None if at.duration is None else round(at.duration, 1),
+                    "http_attempts": list(r.http_attempts) if r else [], "verdict": verdict,
+                    "tokens": dict(r.tokens) if r and r.tokens else None})
+    return out
+
+
 def auto_review(args: list[str], as_json: bool, prefix: str) -> int:
     if not is_git():
         raise not_git()
@@ -394,7 +426,7 @@ def auto_review(args: list[str], as_json: bool, prefix: str) -> int:
         err(prefix, moved_msg)
         code = 1
     # only a review for every required block covers the range; the pre-push hook and the next anchor rely on it
-    auto.record(auto.entry(a, loaded, "auto", code, code == 0, run.label))
+    auto.record(auto.entry(a, loaded, "auto", code, code == 0, run.label, blocks_summary(run), moved))
     return code
 
 
@@ -1033,6 +1065,29 @@ def cmd_init(rest: list[str]) -> int:
     return 0
 
 
+STATS_USAGE = "revo stats [--json] [--days N] [--all]"
+
+
+def cmd_stats(rest: list[str], as_json: bool) -> int:
+    """Review telemetry from the --auto journals: this repository, or every one with --all. Files only."""
+    days, all_repos, i = stats.DAYS_DEFAULT, False, 0
+    while i < len(rest):
+        if rest[i] == "--all":
+            all_repos, i = True, i + 1
+        elif rest[i] == "--days" and i + 1 < len(rest) and rest[i + 1].isdigit() and int(rest[i + 1]) >= 1:
+            days, i = int(rest[i + 1]), i + 2
+        else:
+            raise Usage(STATS_USAGE)
+    if not all_repos and not is_git():
+        raise not_git()
+    d = stats.collect(all_repos, days)
+    if as_json:
+        emit_json({"ok": True, **d})
+    else:
+        print(stats.text(d))
+    return 0
+
+
 def cmd_rounds(rest: list[str]) -> int:
     """Review rounds per commit: without an argument show it, with a number write it (the same path as apply)."""
     if not rest:
@@ -1230,7 +1285,32 @@ def cmd_dry(rest: list[str], as_json: bool) -> int:
     return 0
 
 
+def _on_signal(signum, frame) -> None:
+    """Reviewer CLIs run in their own process groups and no longer get the terminal's Ctrl+C or a SIGTERM sent to
+    revo: base.cancel kills them. With worker threads alive (parallel required blocks) the run ends here at once, as
+    an unhandled SIGTERM ended it before: the thread pool would wait on the way out for a gemini/vertex request or
+    retry pause of up to 15 min. Without them the exception unwinds normally."""
+    if not base.cancel(signum):
+        return   # the main thread is starting a CLI: it stops it and raises right after registering it
+    if any(t is not threading.main_thread() and t.is_alive() and not t.daemon for t in threading.enumerate()):
+        # no message: a write to a full or reentered stderr could block or raise here and keep revo alive
+        os._exit(130 if signum == signal.SIGINT else 128 + signum)
+    base.raise_cancel()
+
+
 def main(argv: list[str] | None = None) -> int:
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        try:
+            signal.signal(sig, _on_signal)
+        except (ValueError, OSError):
+            pass   # not the main thread (revo used as a library): the caller owns the signals
+    try:
+        return _main(argv)
+    finally:
+        kill_reviewers()
+
+
+def _main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     as_json = "--json" in args
     args = [a for a in args if a != "--json"]
@@ -1274,6 +1354,8 @@ def main(argv: list[str] | None = None) -> int:
                 return cmd_reset(rest)
             if cmd == "rounds":
                 return cmd_rounds(rest)
+            if cmd == "stats":
+                return cmd_stats(rest, as_json)
             if cmd == "missing":
                 return cmd_missing(rest)
             if cmd == "init":

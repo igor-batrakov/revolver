@@ -34,8 +34,9 @@ revo add gemini gemini-3.8-flash high   # a disabled fallback block at the end; 
 The model has no access to your files. revo sends it the project rules (`AGENTS.md`), the diff of the target and the
 changed files after the change; secret files are left out, and a payload that looks like it holds a secret is not
 sent. Over 600 KB only the diff is sent; a bigger diff gets no review (the chain goes on). `effort` (low/medium/high,
-and xhigh where the model takes it: `revo engines` shows the levels of each model) is the model's thinking level; `--hard` is an adversarial prompt. An HTTP 429 is a plain failure, no limit is
-recorded.
+and xhigh where the model takes it: `revo engines` shows the levels of each model) is the model's thinking level; `--hard` is an adversarial prompt. An HTTP 429 is retried once (after
+`Retry-After`, at most 120 s, or 60 s, within the 900 s budget of the block); a second 429 is a plain failure, no
+limit is recorded.
 
 **Gemini on Vertex AI (`vertex` engine).** The same review through Google Cloud, authorised by your `gcloud` login
 instead of a key — for organisations that disallow API keys, or to pay with Google Cloud credits. revo takes a
@@ -76,6 +77,7 @@ revo dry [target]                            who would be called and in which or
 revo trust | untrust                         apply this repo's .revolver.json (until the file changes) / stop
 revo init [--yes]                            new chain from installed CLIs (model default; without --yes — preview)
 revo rounds [N]                              review rounds per commit (default 2): show / set
+revo stats [--json] [--days N] [--all]       reviews from the --auto journal: levels, models, failures, 429, time, tokens
 revo missing [ask|note]                      required block without a review: the commit waits / commit with a note
 revo doctor [--json]                         is the chain ready: config, CLIs, reviewer hooks (1 — problems)
 revo hook install [--yes]                    agy review hook (agy is disabled) in ~/.gemini/config/hooks.json (without --yes — preview)
@@ -166,6 +168,7 @@ review incomplete (exit 3); a fallback for every required block goes at the bott
     {"id": "opus", "engine": "claude", "model": "claude-opus-5-5", "effort": "high", "role": "required", "takes_over": "-"}
   ],
   "limit_max_wait_min": 30,
+  "review_timeout_min": 30,
   "review_rounds": 2,
   "missing_review": "ask"
 }
@@ -177,6 +180,7 @@ Fields of `~/.config/revolver/chain.json`:
 |---|---|
 | `chain` | blocks in order: `id` (letters, digits, `._-`), `engine` (`codex`, `claude`, `gemini`, `vertex`, `agy` — disabled), `model` (`default` or a name of letters, digits, `._-`; for gemini and vertex `default` is `gemini-3.8-flash`), `effort` (codex and claude: low/medium/high/xhigh/max; gemini and vertex: low/medium/high, and xhigh where the model takes it, the thinking level; agy: low/medium/high, appended to the model name), `on`, `role`, `takes_over`, `project` (vertex only: the Google Cloud project to use and bill) |
 | `limit_max_wait_min` | the longest a recorded account limit keeps an engine out, minutes (30) |
+| `review_timeout_min` | the longest one codex or claude review may run, minutes (30, 1–240); then its process group is killed and an `any_fail` fallback takes over |
 | `review_rounds` | review runs per commit for the agent's rules (2); one number for the whole chain, a trusted `.revolver.json` may set its own |
 | `missing_review` | a required block without a review while others reviewed: `ask` (the commit waits) or `note` (commit with a note) |
 | `lang` | `en` or `ru`; absent means the environment decides |

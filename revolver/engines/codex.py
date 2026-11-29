@@ -12,7 +12,8 @@ from datetime import datetime, timedelta
 
 from ..i18n import tr
 from ..target import Target, hard_task
-from .base import DEFAULT_MODEL, DiscoverError, Result, capture, git_root, say, tail_bytes
+from .base import (DEFAULT_MODEL, DiscoverError, Result, capture_reviewer, git_root, say, tail_bytes,
+                   timeout_message)
 
 NAME = "codex"
 DISPLAY = "Codex"
@@ -268,8 +269,16 @@ def discover() -> list[dict]:
 
 def run(block, target: Target, ctx) -> Result:
     # from the repository root: it becomes the Codex workspace root, and the profile opens exactly it for reading
-    rc, out = capture(argv(block, target), env=git_env(), cwd=git_root())
+    rc, out, stopped = capture_reviewer(argv(block, target), env=git_env(), cwd=git_root(),
+                                        timeout=ctx.review_timeout)
     res = Result(ok=False, rc=rc, raw=out)
+    if stopped:
+        # before the "ERROR:" parsing: the partial log may hold "usage limit" text from the code it read, and a
+        # stopped run is not a limit (a limit would open the limit fallbacks and keep Codex out for every session)
+        res.kind = "fail"
+        if stopped == "timeout":
+            say(ctx.prefix, timeout_message(block.model, ctx.review_timeout))
+        return res
     refused = len(out) < 800 and REFUSAL.search(out) is not None
     # an account limit (not a model refusal): "ERROR: You've hit your usage limit … try again at 12:20 PM". Only the
     # last "ERROR:" line counts, the final codex error: `codex review` output also contains the code it read, and that

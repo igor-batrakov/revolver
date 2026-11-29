@@ -31,3 +31,4 @@ jobs:
       - run: python3 tests/test_auto.py
       - run: python3 tests/test_gemini.py
       - run: python3 tests/test_models.py
+      - run: python3 tests/test_timeout.py

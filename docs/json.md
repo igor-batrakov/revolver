@@ -96,7 +96,7 @@ arguments to `ls`, `status`, `engines`, `version`, `doctor` give `usage`. An une
  "chain": [{"id": "sol", "engine": "codex", "model": "gpt-6.1-sol", "effort": "max", "on": true, "takes_over": "-",
             "role": "required"}, "…"],
  "effective": ["…"],
- "settings": {"review_rounds": 2, "lang": null, "missing_review": "ask"}, "effective_settings": {"…": "…"},
+ "settings": {"review_rounds": 2, "lang": null, "missing_review": "ask", "review_timeout_min": 30}, "effective_settings": {"…": "…"},
  "state": {"sol": {"limit_until": 1792745400, "active": true, "limit_source": "revo", "account": null}, "…": {}},
  "effective_state": {"…": {}}}
 ```
@@ -124,6 +124,8 @@ Everything in the answer comes from one read of `chain.json`. With a concurrent 
   revo does not repeat reviews itself, the agent's rules read the number (`revo rounds`). `lang` is `en`, `ru` or
   `null` when not set (then the environment decides). `missing_review` is what the agent does when a required block
   got no review while others did: `ask` (the commit waits for the user) or `note` (commit with a note).
+  `review_timeout_min` is the longest one codex or claude review may run, minutes (1–240, default 30); then its
+  process group is killed and the run is a plain failure that `any_fail` fallbacks take over.
 - `repo_ignored` is the path of a `.revolver.json` that exists but is not applied because it is not trusted
   (`revo trust`; any edit of the file drops trust). Otherwise `null`. Always `null` for a GUI with cwd `/`.
 - `state` is keyed by the `id`s of `chain`, `effective_state` by the `id`s of `effective`. There are two because one
@@ -252,10 +254,10 @@ Operations on stdin rather than a whole chain:
   fields, the derived ones, see `ls`), so that no block silently changes its role: removing the last block with a
   role does not turn a fallback into a required block. A new block without `role` is written as `fallback`, a
   required one without `takes_over` gets `-`.
-- `settings` edits only `review_rounds` (an integer 1–20), `lang` (`en`, `ru` or `null`) and `missing_review`
-  (`ask`, `note`): `{"settings": {"review_rounds": 3}}`. `"lang": null` removes `lang` from `chain.json`, and the
+- `settings` edits only `review_rounds` (an integer 1–20), `lang` (`en`, `ru` or `null`), `missing_review`
+  (`ask`, `note`) and `review_timeout_min` (an integer 1–240): `{"settings": {"review_rounds": 3}}`. `"lang": null` removes `lang` from `chain.json`, and the
   language comes from the environment again ("system default"); `diff.settings` then has `new: null`. For
-  `review_rounds` `null` is an error.
+  `review_rounds` and `review_timeout_min` `null` is an error.
 - A chain without an enabled required block is accepted (the user may switch reviews off); a review then gives
   `no_required_blocks`, and `doctor` reports it. A client shows a warning.
 - Under the lock (at most 3 s, else exit 5) revo compares `base`: a mismatch gives exit 4. Then it applies `remove`,
@@ -312,6 +314,13 @@ stale registry entries that can be removed.
   error gives an error object as above.
 - `revo dry --json` is the plan: `target`, `steps` (`id`, `engine`, `model`, `effort`, `role`, `when`, `argv`,
   `limit_until`). For `gemini` and `vertex` `argv` is the request, `["POST", "<URL>"]` (no key or token in it).
+- `revo stats [--days N] [--all] --json` reads the `revo --auto` journals only (no network): `scope` (`repo` or
+  `all`), `days` (default 30), `runs` (`--auto` decisions in the period), `with_telemetry` (runs with per-block data),
+  `levels` (`"0"`, `"1"`, `"2"` → count), `reviews` (`complete`, `partial`, `none` among levels 1–2), `reasons`
+  (`code`, `count` — runs raised by it, top 10), `level1` (`reviews`, `issues`), `models` — per `engine` and `model`:
+  `runs`, `ok`, `fail`, `limit`, `skipped_limit`, `too_big`, `clean`, `issues`, `http_429` (runs that got a 429),
+  `retry_saved` (of them, ended with a review), `avg_duration_s` (null without data), `tokens` (`prompt`,
+  `candidates`, `thoughts`, `total`). Without `--all` it needs a git repository (`not_git`).
 - `revo level --json` is the assessment: `ok` (false with secrets), `exit` (0, or 6 with secrets), `label`, `level`
   (0–2), `hard`, `base` (null — from the root), `head`, `base_source` (`journal`, `upstream`, `parent`, `root`,
   `arg`), `commits` (oldest first), `lines`, `files`, `reasons` (`level`, `code`, `text`, `path`, `hard`), `debt`

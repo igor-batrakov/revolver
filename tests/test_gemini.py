@@ -2,6 +2,7 @@
 """The gemini engine (Gemini API) against a local stub server: what is sent (the key only in the header, rules, diff,
 full files, no secrets), how answers are read, the size limit, doctor/engines/dry. No network."""
 import atexit
+import glob
 import http.server
 import json
 import os
@@ -34,9 +35,13 @@ class H(http.server.BaseHTTPRequestHandler):
         REQS.append({"path": self.path, "key": self.headers.get("x-goog-api-key"),
                      "auth": self.headers.get("Authorization"), "uproj": self.headers.get("x-goog-user-project"),
                      "body": json.loads(self.rfile.read(n).decode())})
-        b = json.dumps(MODE["body"]).encode()
+        # seq: answers for the next requests in turn, (status, body, Retry-After or None); then MODE as usual
+        status, body, retry_after = MODE["seq"].pop(0) if MODE.get("seq") else (MODE["status"], MODE["body"], None)
+        b = json.dumps(body).encode()
         cut = MODE.get("cut") and MODE["cut"] in self.path
-        self.send_response(MODE.get("cut_status", MODE["status"]) if cut else MODE["status"])
+        self.send_response(MODE.get("cut_status", status) if cut else status)
+        if retry_after is not None:
+            self.send_header("Retry-After", retry_after)
         if MODE.get("location"):
             self.send_header("Location", MODE["location"])
         self.send_header("Content-Type", "application/json")
@@ -62,7 +67,8 @@ URL = f"http://127.0.0.1:{srv.server_address[1]}"
 
 ENV = {k: v for k, v in os.environ.items() if not k.startswith(("CODEX_", "AGY_", "REVO_", "GEMINI_"))}
 ENV.update(HOME=os.path.join(W, "home"), XDG_CONFIG_HOME=os.path.join(W, "cfg"), XDG_STATE_HOME=os.path.join(W, "st"),
-           REVO_LANG="ru", GEMINI_API_KEY="test-key-123", REVO_GEMINI_TEST_URL=URL, TMPDIR=W + "/")
+           REVO_LANG="ru", GEMINI_API_KEY="test-key-123", REVO_GEMINI_TEST_URL=URL, TMPDIR=W + "/",
+           REVO_GEMINI_TEST_SLEEP_FACTOR="0")
 # the macOS keychain does not follow HOME: a stub security (no such item) keeps a real key of this machine out
 NOKEYCHAIN = os.path.join(W, "nokeychain")
 os.makedirs(NOKEYCHAIN)
@@ -166,9 +172,97 @@ for name, status, body, want in [
     MODE.update(status=status, body=body)
     rc, out, last = rv("HEAD")
     ok(f"2 {name}: exit 1, no review", rc == 1 and want in out and "РЕВЬЮ GEMINI API НЕ ВЫПОЛНЕНО" in out, out)
+    if status == 429:
+        ok("2 a 429 is retried once, then a failure", len(REQS) == 2 and "HTTP 429 — повтор через 60 с" in out, out)
+    elif status == 403:
+        ok("2 a 403 is not retried", len(REQS) == 1 and "повтор" not in out, out)
 st = os.path.join(W, "st", "revolver", "limits.json")
 ok("2 a 429 records no limit", not os.path.exists(st) or "gemini" not in open(st).read())
 
+# 2b. 429 then a review: the retry gives the review; 503 is not retried (it may come after billed thinking)
+E429 = {"error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "busy"}}
+MODE.update(status=200, body=answer("Замечаний нет"), seq=[(429, E429, "5")])
+rc, out, last = rv("HEAD")
+ok("2b 429 then 200: exit 0, two requests, the same body, the pause from Retry-After",
+   rc == 0 and len(REQS) == 2 and REQS[0]["body"] == REQS[1]["body"] and "Замечаний нет" in out
+   and "HTTP 429 — повтор через 5 с" in out, out)
+MODE.update(status=200, body=answer("Замечаний нет"),
+            seq=[(503, {"error": {"code": 503, "status": "UNAVAILABLE", "message": "x"}}, None)])
+rc, out, last = rv("HEAD")
+ok("2b 503: no retry, exit 1", rc == 1 and len(REQS) == 1 and "HTTP 503" in out, out)
+MODE["seq"] = []
+
+# 2c. the pause and the budget (the function, without a server)
+sys.path.insert(0, ROOT)
+from revolver.engines import gemini as G  # noqa: E402
+ok("2c Retry-After: absent, 0, negative, a date -> 60; 5 -> 5; 999 -> 120",
+   [G.retry_pause(v) for v in (None, "0", "-5", "Wed, 21 Oct 2026 07:28:00 GMT", "5", " 120 ", "121", "999")]
+   == [60, 60, 60, 60, 5, 120, 120, 120])
+ok("2c the budget is checked before the pause",
+   G.retry_wait("30", 89) is None and G.retry_wait("30", 90) == 30
+   and G.retry_wait(None, 119) is None and G.retry_wait(None, 120) == 60)
+slept = []
+real_sleep, real_monotonic = G.time.sleep, G.time.monotonic
+try:
+    G.time.sleep = slept.append
+    os.environ[G.RETRY_TEST_ENV] = "0"
+    G._sleep(60, True)
+    G._sleep(60, False)
+finally:
+    G.time.sleep = real_sleep
+    os.environ.pop(G.RETRY_TEST_ENV, None)
+ok("2c the test sleep factor is honoured only for the local server", slept == [0.0, 60], str(slept))
+
+
+class Trickle:
+    """A response whose body comes one socket read at a time while the clock runs: 10 s per read."""
+    length = None
+
+    def __init__(self):
+        self.n = 0
+
+    def read1(self, size):
+        self.n += 1
+        G.time.monotonic = lambda n=self.n: 100.0 + n * 10
+        return b"x"
+
+
+t = Trickle()
+try:
+    G.time.monotonic = lambda: 100.0
+    G._read(t, 125.0)
+    stopped = False
+except G.BudgetSpent:
+    stopped = True
+finally:
+    G.time.monotonic = real_monotonic
+ok("2c a trickling answer stops at the deadline, after the reads that fit", stopped and t.n == 3, str(t.n))
+
+
+class SlowEnd(Trickle):
+    """The body fits, but the final (empty) read ends past the deadline: slow chunked trailers."""
+    def read1(self, size):
+        self.n += 1
+        G.time.monotonic = lambda n=self.n: 100.0 + (50 if n == 2 else 1)
+        return b"x" if self.n == 1 else b""
+
+
+try:
+    G.time.monotonic = lambda: 100.0
+    G._read(SlowEnd(), 125.0)
+    stopped = False
+except G.BudgetSpent:
+    stopped = True
+finally:
+    G.time.monotonic = real_monotonic
+ok("2c the end of the answer past the deadline is not an answer", stopped)
+
+# 2d. tokens: usageMetadata goes to the --auto journal, also for an answer that is not a review (Google billed it)
+ok("2d usage_tokens: counts, missing or malformed -> 0, no metadata -> {}",
+   G.usage_tokens({"usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 2, "thoughtsTokenCount": True,
+                                     "totalTokenCount": -1}}) == {"prompt": 10, "candidates": 2, "thoughts": 0,
+                                                                  "total": 0}
+   and G.usage_tokens({}) == {} and G.usage_tokens([]) == {})
 # 3. a secret in the content: nothing is sent, only the kind is named
 write("b.py", 'TOKEN = "ghp_' + "a" * 36 + '"\n')
 git("add", "b.py")
@@ -468,6 +562,21 @@ d = json.loads(out[out.index("{"):]) if "{" in out else {}
 g = sorted(x["path"] for x in (d.get("auto") or {}).get("generated", []))
 ok("20 --auto: generated-looking files hinted, code is not",
    g == ["data/dump.txt", "logs/run.out"] and "похоже на сгенерированное: data/dump.txt (+3500)" in out, out)
+
+# 21. tokens in the --auto journal (after 20: a clean range without the .env commit)
+USAGE = {"promptTokenCount": 1200, "candidatesTokenCount": 30, "thoughtsTokenCount": 400, "totalTokenCount": 1630}
+write("c.py", "z = 1\n")
+git("add", "c.py")
+git("commit", "-qm", "tokens")
+MODE.update(status=200, body={**answer("Посмотрел, всё хорошо."), "usageMetadata": USAGE}, seq=[])
+rc, out, last = rv("--auto", "--min", "2")
+jl = glob.glob(os.path.join(W, "st", "revolver", "repos", "*", "journal.jsonl"))
+rec = json.loads(open(jl[0]).read().strip().splitlines()[-1]) if jl else {}
+b0 = (rec.get("blocks") or [{}])[0]
+ok("2d a billed answer without the review format: its tokens are in the journal",
+   rc == 1 and b0.get("outcome") == "fail" and b0.get("http_attempts") == [200]
+   and b0.get("tokens") == {"prompt": 1200, "candidates": 30, "thoughts": 400, "total": 1630}, out + json.dumps(rec))
+
 
 print(f"total: {PASS} ok, {FAIL} fail (test directory: {W})")
 sys.exit(1 if FAIL else 0)

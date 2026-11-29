@@ -309,9 +309,9 @@ for args in (("version",), ("ls",), ("status",), ("engines",), ("dry",)):
 # 15b. review_rounds, review runs per commit: default 2, apply settings, revo rounds
 reset_files()
 rc, d, _ = revo("ls", "--json")
-ok("15b ls: settings review_rounds 2, lang null (from the environment), missing_review ask",
-   rc == 0 and d["settings"] == {"review_rounds": 2, "lang": None, "missing_review": "ask"}
-   and d["effective_settings"] == {"review_rounds": 2, "lang": None, "missing_review": "ask"}, d)
+SET0 = {"review_rounds": 2, "lang": None, "missing_review": "ask", "review_timeout_min": 30}
+ok("15b ls: settings review_rounds 2, lang null (from the environment), missing_review ask, review_timeout_min 30",
+   rc == 0 and d["settings"] == SET0 and d["effective_settings"] == SET0, d)
 rc, d, _ = apply({"schema": 2, "base": rev(), "settings": {"review_rounds": 3}})
 ok("15b apply settings: written, diff.settings", rc == 0 and json.load(open(CFG))["review_rounds"] == 3
    and d["diff"]["settings"] == [{"field": "review_rounds", "old": 2, "new": 3}] and d["diff"]["changes"] == [], d)

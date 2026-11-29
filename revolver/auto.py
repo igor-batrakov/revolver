@@ -522,9 +522,10 @@ def record(entry: dict) -> None:
             fcntl.flock(lock, fcntl.LOCK_UN)
 
 
-def journal() -> list[dict]:
+def journal(path: str | None = None) -> list[dict]:
+    """This repository's journal, or the one at path (revo stats --all)."""
     try:
-        with open(journal_path(), "rb") as f:
+        with open(path or journal_path(), "rb") as f:
             lines = f.read().split(b"\n")
     except OSError:
         return []
@@ -599,13 +600,21 @@ def uncovered(cs: list[tuple[str, list[str]]]) -> list[tuple[str, list[str]]]:
     return [x for x in cs if x[0] in left]
 
 
-def entry(a: Assessment, loaded: config.Loaded, kind: str, exit_code: int, covered: bool, label: str = "") -> dict:
+def entry(a: Assessment, loaded: config.Loaded, kind: str, exit_code: int, covered: bool, label: str = "",
+          blocks: list | None = None, head_moved: bool = False) -> dict:
+    """One journal record. blocks: per started block of a review (cli.blocks_summary) — telemetry for revo stats,
+    inside the record rather than a line of its own: anchor() takes any record with a head as a decision."""
+    extra = {}
+    if blocks is not None:
+        extra["blocks"] = blocks
+    if head_moved:
+        extra["head_moved"] = True
     return {"kind": kind, "repo": git("rev-parse", "--show-toplevel").strip(), "base": a.base, "head": a.head,
             "base_source": a.base_source, "commits": len(a.commits), "lines": a.lines, "files": a.files,
             "level": a.level, "hard": a.hard,
             "reasons": [{"code": r.code, "level": r.level, "path": r.path} for r in a.reasons],
             "secrets": len(a.secrets), "config_rev": loaded.rev, "repo_config": a.repo_config,
-            "repo_sha": loaded.repo_sha, "exit": exit_code, "covered": covered, "label": label}
+            "repo_sha": loaded.repo_sha, "exit": exit_code, "covered": covered, "label": label, **extra}
 
 
 def null_sha(s: str) -> bool:

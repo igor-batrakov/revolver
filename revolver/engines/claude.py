@@ -8,7 +8,8 @@ import sys
 
 from ..i18n import tr
 from ..target import Target, answer_format, hard_task
-from .base import DEFAULT_MODEL, REVIEW_FORMAT, Result, capture, git_root, head_bytes, reviewer_env, say
+from .base import (DEFAULT_MODEL, REVIEW_FORMAT, Result, capture_reviewer, git_root, head_bytes, reviewer_env, say,
+                   timeout_message)
 
 NAME = "claude"
 DISPLAY = "Claude"
@@ -73,7 +74,11 @@ def run(block, target: Target, ctx) -> Result:
         say(ctx.prefix, tr(f"{block.model} — нет ревью: не найден хук только-чтения {missing[0]}",
                            f"{block.model} — no review: read-only hook {missing[0]} not found"))
         return Result(ok=False, rc=2, kind="fail")
-    rc, out = capture(argv(block, target), env=reviewer_env())
+    rc, out, stopped = capture_reviewer(argv(block, target), env=reviewer_env(), timeout=ctx.review_timeout)
+    if stopped:
+        if stopped == "timeout":
+            say(ctx.prefix, timeout_message(block.model, ctx.review_timeout))
+        return Result(ok=False, rc=rc, raw=out, kind="fail")
     # an answer without review format (refusal, limit, cut-off) is not a review
     if rc != 0 or not REVIEW_FORMAT.search(out):
         say(ctx.prefix, tr(f"{block.model} — нет ревью (код {rc}): ", f"{block.model} — no review (exit {rc}): ")
