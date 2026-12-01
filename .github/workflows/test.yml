@@ -9,7 +9,7 @@ permissions:
 
 jobs:
   test:
-    # test_revo.sh uses BSD date (-v); Linux comes later
+    # macOS only: Linux is not supported (test_revo.sh uses BSD date -v)
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7.0.1

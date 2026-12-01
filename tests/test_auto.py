@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""revo --auto, revo level, the pre-push hook and revo rule (docs/SPEC-stage4-auto.md).
+"""revo --auto, revo level, the pre-push hook and revo rule.
 Temporary HOME, XDG paths and git repositories; stub codex/claude in PATH log their arguments. No network."""
 import atexit
 import json

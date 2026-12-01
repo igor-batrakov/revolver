@@ -1,4 +1,4 @@
-"""revo stats: review telemetry from the revo --auto journals (docs/SPEC-stage6-review-quality.md §3). Reads files only:
+"""revo stats: review telemetry from the revo --auto journals. Reads files only:
 no network, no engine CLI. Per model — reviews, failures, HTTP 429 and what the retry saved, time, tokens, share of
 "no issues"; per level — runs, the top reasons for raising it, how often a level-1 review found something."""
 from __future__ import annotations

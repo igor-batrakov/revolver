@@ -217,7 +217,7 @@ def finish(run: chain.Run, target: Target, loaded: config.Loaded, prefix: str, a
     if run.status == "partial":
         # the line goes into the commit message: who gave no review and what to do with the commit
         run.label += f" — {missing_tail(missing_review)}"
-    # 0: every required block reviewed; 3: some of them (docs/SPEC-stage3-chain.md §2); 1: none
+    # 0: every required block reviewed; 3: some of them (README, "The chain"); 1: none
     code = {"complete": 0, "partial": 3, "none": 1}[run.status]
     if as_json:
         emit_json({**run_json(run, target, code, prefix, missing_review), **(extra or {})})
@@ -242,7 +242,7 @@ def finish(run: chain.Run, target: Target, loaded: config.Loaded, prefix: str, a
     return code
 
 
-# --- revo --auto: the level from the commits (docs/SPEC-stage4-auto.md) ---
+# --- revo --auto: the level from the commits (README, "Auto mode") ---
 
 AUTO_USAGE = "revo --auto | level [--min 1|2] [--hard] [--base <commit>]"
 SECRET_EXIT = 6
@@ -562,7 +562,7 @@ ACCEPT_ASSESS_MAX = 200   # more not yet covered commits are only counted: two g
 
 def cmd_accept(rest: list[str]) -> int:
     """revo accept <commit>: the history up to the commit counts as covered without a review — the user's decision
-    (docs/SPEC-stage4-auto.md §8), so only in a terminal after y/N, like revo trust. It changes what pre-push
+    (README, "Auto mode"), so only in a terminal after y/N, like revo trust. It changes what pre-push
     sees as covered, not where revo --auto starts."""
     if len(rest) != 1 or rest[0].startswith("-"):
         raise Usage("revo accept <commit>")
@@ -925,7 +925,7 @@ def cmd_trust(on: bool) -> int:
     if config.is_trusted(p, raw):
         print(tr(f"уже доверен: {p} — файл не менялся", f"already trusted: {p} — the file has not changed"))
         return 0
-    # trust is the user's decision, shown the change: an agent's shell has no terminal (docs/SPEC-stage4-auto.md §5)
+    # trust is the user's decision, shown the change: an agent's shell has no terminal
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         raise ConfigError(tr("revo trust — только в терминале: покажет изменения файла и спросит y/N",
                              "revo trust needs a terminal: it shows the file's changes and asks y/N"), "needs_tty")

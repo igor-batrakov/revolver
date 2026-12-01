@@ -1,5 +1,5 @@
 """The revolver: every enabled required block runs (several at once in parallel); a fallback below a required block
-that gave no review runs for it when its takes_over condition holds (docs/SPEC-stage3-chain.md §1)."""
+that gave no review runs for it when its takes_over condition holds (README, "The chain")."""
 from __future__ import annotations
 
 import threading

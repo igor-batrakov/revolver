@@ -1,4 +1,4 @@
-"""revo --auto: the review level from the commits themselves (docs/SPEC-stage4-auto.md).
+"""revo --auto: the review level from the commits themselves (README, "Auto mode").
 
 0 — no review (plain-text notes, small; the unreviewed level-0 commits are a debt with a limit), 1 — a light review
 (the first required block, effort medium), 2 — the full chain, adversarial when a risky path or sign is found. The

@@ -529,7 +529,7 @@ OUT=$(cd "$W/repo" && env -u REVO_LANG -u LC_ALL -u LC_MESSAGES -u LANG "$B/revo
 ok "50 nothing set: en" 'grep -q "^# *on *id" <<<"$OUT"'
 legacy_cfg; clear_state
 
-# 51. required and fallback blocks (docs/SPEC-stage3-chain.md §1–2): the SPEC example chain
+# 51. required and fallback blocks: the README example chain
 roles_cfg() {
   cat > "$CFG" <<EOF
 {"chain": [

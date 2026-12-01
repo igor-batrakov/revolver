@@ -1,7 +1,7 @@
 """Gemini through the Gemini API (generateContent) with the user's own API key — no CLI.
 
-The model has no access to the disk or the network: revo itself collects what it sends (docs/SPEC-stage5-gemini-api.md
-§2) — the project rules (AGENTS.md), the diff of the target and the full versions of the changed files. Secret files
+The model has no access to the disk or the network: revo itself collects what it sends (SECURITY.md) —
+the project rules (AGENTS.md), the diff of the target and the full versions of the changed files. Secret files
 (the masks of the reviewer hooks and of revo --auto) are never sent, and a payload that still looks like it holds a
 secret is not sent at all. Too big for SIZE_LIMIT: the diff alone; the diff does not fit either: no review.
 

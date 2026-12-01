@@ -384,7 +384,7 @@ ok("17 an exception in JSON mode: code internal, traceback in stderr", rc == 2 a
    and d["error"]["code"] == "internal" and "ZeroDivisionError" in d["error"]["message"]
    and "Traceback" in errbuf.getvalue(), (rc, d))
 
-# 18. roles (docs/SPEC-stage3-chain.md): derived in a chain without them, apply add/remove/role, missing_review
+# 18. roles: derived in a chain without them, apply add/remove/role, missing_review
 reset_files()
 rc, d, _ = revo("ls", "--json")
 ok("18 ls: no role fields in the file — the first enabled block required, the rest fallback",

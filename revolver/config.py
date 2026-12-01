@@ -3,7 +3,7 @@ trusted) > the global ~/.config/revolver/chain.json > built-in defaults. A layer
 whole chain.
 
 role: every enabled required block runs (in parallel); a fallback block reviews for the topmost required block above
-it that gave no review yet, when its takes_over condition holds (docs/SPEC-stage3-chain.md §1):
+it that gave no review yet, when its takes_over condition holds (README, "The chain"):
   limit    — that required block, or a fallback already tried for it, hit an account limit (the codex adapter
              detects one), or the change is too big for a gemini/vertex request;
   any_fail — no review for any reason;
@@ -60,7 +60,7 @@ DEFAULTS = {
 }
 ROUNDS_MAX = 20
 REVIEW_TIMEOUT_MAX = 240   # minutes
-# revo --auto: review level rules (docs/SPEC-stage4-auto.md §2). Not part of DEFAULTS: they are not chain settings,
+# revo --auto: review level rules (README, "Auto mode"). Not part of DEFAULTS: they are not chain settings,
 # and revo ls / apply keep showing and comparing the chain config as before. A path pattern without "/" matches any
 # path component (a directory or the file name), one with "/" the whole path; case-insensitive.
 AUTO_DEFAULTS = {
@@ -84,7 +84,7 @@ AUTO_DEFAULTS = {
                "Pipfile.lock", "setup.py", "setup.cfg", "Cargo.toml", "Cargo.lock", "go.mod", "go.sum", "Gemfile",
                "Gemfile.lock", "composer.json", "composer.lock", ".gitmodules", ".revolver.json",
                ".env.example", ".env.sample", ".env.template", ".env.dist"],
-    # not sent to the gemini/vertex reviewer, only named with the size (docs/SPEC-stage5-gemini-api.md §2): generated
+    # not sent to the gemini/vertex reviewer, only named with the size: generated
     # noise. Never excluded whatever the pattern: code (by extension or #!) and force2/min1 paths. The level ignores it
     "exclude": ["*.map", "*.snap", "*.min.js", "*.min.css"],
 }
