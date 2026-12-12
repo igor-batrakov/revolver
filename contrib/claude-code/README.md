@@ -37,6 +37,7 @@ model prompts are in Russian, as in the original scripts. New setups should call
 - `codex-review [--hard] [<commit> | --base <branch>]` — the chain from your `chain.json`; exit 0, 1 or 2 (and 3
   for an incomplete review, only with several required blocks).
   `REVO_FAIL_NOTE` sets the tail of the "no review" line (default: «решение за вами»).
-- `agy-review` — disabled together with the agy engine (see README.md): always exits 1 without starting agy.
+- `agy-review [<commit> | <base>..<branch>]` — Gemini only, with `AGY_MODEL` and `AGY_FALLBACK_MODEL`; exit 3 when
+  neither model answered. Needs the agy review hook (`revo hook install`).
 
 Both take `revo` from `REVO_BIN` or `PATH`. To install, copy or symlink them into a directory on the agent's `PATH`.

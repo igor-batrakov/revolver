@@ -15,9 +15,9 @@ import time
 W = tempfile.mkdtemp(prefix="revo-json.")
 # the test directory is removed on exit, even after a failure
 atexit.register(shutil.rmtree, W, True)
-# agy is blocked in the real tree (engines/agy.py); the scenarios with an agy block run on an unblocked copy
+# the scenarios with an agy block run on a copy with agy allowed (tests/tree_copy.sh), whatever the kill switch says
 ROOT = os.path.join(W, "src")
-subprocess.run(["bash", os.path.join(os.path.dirname(os.path.abspath(__file__)), "unblocked_tree.sh"),
+subprocess.run(["bash", os.path.join(os.path.dirname(os.path.abspath(__file__)), "tree_copy.sh"),
                 os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ROOT], check=True)
 REVO = os.path.join(ROOT, "revo")
 ENV = {k: v for k, v in os.environ.items() if not k.startswith(("CODEX_", "AGY_", "REVO_"))}
@@ -148,7 +148,7 @@ ok("5 --check: ok, the edited chain, no file created",
 ok("5 --check: diff of order and fields",
    d["diff"]["order"] == {"old": ["codex", "claude", "agy"], "new": ["agy", "codex", "claude"]}
    and sorted((c["id"], c["field"], c["old"], c["new"]) for c in d["diff"]["changes"])
-   == [("agy", "on", True, False), ("codex", "effort", "high", "xhigh")], d["diff"])
+   == [("codex", "effort", "high", "xhigh")], d["diff"])   # agy is already off in the defaults
 
 # 6. apply: written, config_rev = sha256 of the file, ls sees the same
 rc, d, _ = apply(ops)
@@ -219,12 +219,12 @@ ok("9 unknown apply flag: usage, JSON", rc == 2 and d["error"]["code"] == "usage
 # 10. fields outside the operations do not change; top-level keys of the file stay
 with open(CFG, "w") as f:
     json.dump({"limit_max_wait_min": 7}, f)
-rc, d, _ = apply({"schema": 2, "base": rev(), "set": {"agy": {"on": False}}})
+rc, d, _ = apply({"schema": 2, "base": rev(), "set": {"agy": {"on": True}}})
 with open(CFG) as f:
     saved = json.load(f)
 ok("10 limit_max_wait_min intact, only agy's on edited",
    rc == 0 and saved["limit_max_wait_min"] == 7
-   and [c["field"] for c in d["diff"]["changes"]] == ["on"] and saved["chain"][2]["on"] is False, (d, saved))
+   and [c["field"] for c in d["diff"]["changes"]] == ["on"] and saved["chain"][2]["on"] is True, (d, saved))
 
 # 11. terminal on/off/up go the same way (validation and writing), the edit shows in ls
 rc, _, _ = revo("off", "1")
@@ -262,7 +262,7 @@ rc, d, _ = revo("engines", "--json", env=dict(ENV, PATH=f".::{stub}:/usr/bin:/bi
 eng = {e["name"]: e for e in (d or {}).get("engines", [])}
 ok("13 engines: five engines, effort per engine, takes_over",
    rc == 0 and list(eng) == ["codex", "agy", "claude", "gemini", "vertex"]
-   and eng["agy"]["efforts"] == ["low", "medium", "high"] and eng["gemini"]["path"] is None
+   and eng["agy"]["efforts"] == ["low", "medium", "high", "xhigh"] and eng["gemini"]["path"] is None
    and eng["vertex"]["path"] is None
    and "max" in eng["codex"]["efforts"] and d["takes_over"] == ["-", "limit", "any_fail"]
    and eng["codex"]["models"] and eng["claude"]["custom_model"] is True, d)
@@ -339,7 +339,8 @@ ok("15b revo rounds 4 / revo rounds / a bad value", p.returncode == 0 and p2.std
    and p3.returncode == 2 and json.load(open(CFG))["review_rounds"] == 4, (p.stderr, p2.stdout, p3.stderr))
 reset_files()
 
-# 15c. model default: no model flag is passed to the CLI
+# 15c. model default: no model flag is passed to the CLI (agy is off in the defaults: switched on here)
+revo("on", "3")
 rc, d, _ = revo("dry", "--json", cwd=repo)
 argv = {s["engine"]: s["argv"] for s in d["steps"]}
 ok("15c default: no -c model / --model, effort is passed",
@@ -348,6 +349,7 @@ ok("15c default: no -c model / --model, effort is passed",
    and "--model" not in argv["claude"] and "--effort" in argv["claude"] and "--model" not in argv["agy"], argv)
 rc, d, _ = revo("engines", "--json")
 ok("15c engines: default first in models", all(e["models"][0] == "default" for e in d["engines"]), d)
+reset_files()
 
 # 16. chain, config_rev and effective come from one read of chain.json: an edit by another session between reads
 # does not mix old and new. In process: config.load(), then the file changes, then ls_json.
@@ -423,7 +425,7 @@ ok("18 off 1 in a chain with roles: roles stay", [b["role"] for b in d["chain"]]
 rc, d, _ = apply({"schema": 2, "base": rev(), "set": {"agy": {"role": "fallback"}}})
 ok("18 required -> fallback: takes_over - becomes any_fail",
    rc == 0 and json.load(open(CFG))["chain"][2] == {"id": "agy", "engine": "agy", "model": "default", "effort": "high",
-                                                    "on": True, "takes_over": "any_fail", "role": "fallback"}, d)
+                                                    "on": False, "takes_over": "any_fail", "role": "fallback"}, d)
 new = {"id": "opus", "engine": "claude", "model": "claude-opus-5-5", "effort": "high", "on": True,
        "role": "required", "takes_over": "-"}
 rc, d, _ = apply({"schema": 2, "base": rev(), "remove": ["claude"], "add": [new],
@@ -460,7 +462,8 @@ ok("18 missing_review: apply note, revo missing shows it, revo missing ask write
    rc == 0 and d["diff"]["settings"] == [{"field": "missing_review", "old": "ask", "new": "note"}]
    and p.stdout.strip() == "note" and p2.returncode == 0 and json.load(open(CFG))["missing_review"] == "ask"
    and p3.returncode == 2, (d, p.stdout, p2.stderr, p3.stderr))
-rc, d, _ = apply({"schema": 2, "base": rev(), "set": {"opus": {"on": False}, "codex": {"on": False}}})
+rc, d, _ = apply({"schema": 2, "base": rev(), "set": {"opus": {"on": False}, "codex": {"on": False},
+                                                    "agy": {"on": True}}})
 rc2, d2, _ = revo("doctor", "--json")
 ok("18 no enabled required block: apply allows it, doctor reports no_required_blocks",
    rc == 0 and any(c["code"] == "no_required_blocks" for c in d2["checks"]) and d2["healthy"] is False, (d, d2))

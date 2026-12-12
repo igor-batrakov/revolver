@@ -14,9 +14,9 @@ import tempfile
 W = tempfile.mkdtemp(prefix="revo-hookinst.")
 # the test directory is removed on exit, even after a failure
 atexit.register(shutil.rmtree, W, True)
-# agy is blocked in the real tree (engines/agy.py): revo doctor checks the agy hook only on an unblocked copy
+# revo doctor checks the agy hook only while agy is allowed: a copy with the kill switch off (tests/tree_copy.sh)
 ROOT = os.path.join(W, "src")
-subprocess.run(["bash", os.path.join(os.path.dirname(os.path.abspath(__file__)), "unblocked_tree.sh"),
+subprocess.run(["bash", os.path.join(os.path.dirname(os.path.abspath(__file__)), "tree_copy.sh"),
                 os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ROOT], check=True)
 REVO = os.path.join(ROOT, "revo")
 SRC = os.path.join(ROOT, "revolver", "hookscripts", "agy-review-hook.py")
@@ -41,7 +41,7 @@ def ok(name, cond, info=""):
         print(f"FAIL {name}\n     | {str(info)[-700:]}")
 
 
-def home():
+def home(agy_on=True):
     """A new HOME with XDG inside; returns (env, registry path, where the hook goes)."""
     global N
     N += 1
@@ -51,6 +51,9 @@ def home():
     env.update(HOME=h, PATH=f"{STUB}:/usr/bin:/bin", XDG_CONFIG_HOME=os.path.join(h, "cfg"),
                XDG_STATE_HOME=os.path.join(h, "st"), XDG_DATA_HOME=os.path.join(h, "data"),
                REVO_LANG="ru")   # text checks are in Russian whatever the machine locale
+    # agy is off in the built-in defaults; doctor checks its hook only for an enabled agy block
+    if agy_on:
+        subprocess.run([REVO, "on", "3"], capture_output=True, cwd="/", env=env, check=True)
     return env, os.path.join(h, ".gemini", "config", "hooks.json"), os.path.join(h, "data", "revolver",
                                                                                    "agy-review-hook.py")
 
@@ -184,6 +187,37 @@ rc3, d3, c3 = doctor(env)
 ok("12 no interpreter: hook_stale; install fixes it with its own entry", rc == 1 and c["hook:agy"]["code"] == "hook_stale"
    and rc2 == 0 and rc3 == 0 and c3["hook:agy"]["ok"], (d, out, d3))
 
+# 12e. the interpreter is there but does not start (same sha): the test call fails — doctor hook_probe_failed;
+# install does not answer "already installed" but writes its own entry with a live python
+env, reg, dest = home()
+badpy = os.path.join(env["HOME"], "bin", "python3")
+write(badpy, "#!/bin/sh\nexit 1\n")
+os.chmod(badpy, 0o755)
+write(reg, {"old": {"PreToolUse": [{"matcher": ".*", "hooks": [
+    {"type": "command", "command": f"{shlex.quote(badpy)} -I {Q}", "timeout": 10}]}]}})
+rc, d, c = doctor(env)
+rc2, out = revo(env, "hook", "install", "--yes")
+rc3, d3, c3 = doctor(env)
+ok("12e interpreter does not start: hook_probe_failed; install fixes it", rc == 1
+   and c["hook:agy"]["code"] == "hook_probe_failed" and rc2 == 0 and "уже установлен" not in out and rc3 == 0
+   and c3["hook:agy"]["ok"], (d, out, d3))
+
+# 12f. the test call does not depend on the current repository and does not touch the hook's log: doctor and
+# hook install from a repository whose .git/config links to a file inside the work tree
+env, reg, dest = home()
+rc0, _ = revo(env, "hook", "install", "--yes")
+logdir = os.path.join(env["HOME"], ".gemini", "antigravity-cli")
+os.makedirs(logdir, exist_ok=True)
+repo = os.path.join(W, "repo-12f")
+os.makedirs(os.path.join(repo, ".git"))
+write(os.path.join(repo, "cfg"), "[core]\n")
+os.symlink(os.path.join(repo, "cfg"), os.path.join(repo, ".git", "config"))
+p = subprocess.run([REVO, "doctor", "--json"], cwd=repo, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+c = {x["name"]: x for x in json.loads(p.stdout).get("checks", [])}
+p2 = subprocess.run([REVO, "hook", "install"], cwd=repo, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+ok("12f test call: independent of .git/config, log untouched", rc0 == 0 and c["hook:agy"]["ok"]
+   and "уже установлен" in p2.stdout.decode() and os.listdir(logdir) == [], (c.get("hook:agy"), p2.stdout, os.listdir(logdir)))
+
 # 12a. the hook is just an argument and something else runs (python3 -c …): does not count
 for bad in (f"python3 -c 'print(1)' {Q}", f"/bin/sh -c true {Q}", f"python3 {Q}", f"python3 -I {Q} --x",
             'python3 -I "~/h.py"', "python3 -I h.py"):
@@ -228,8 +262,9 @@ write(os.path.join(env["XDG_CONFIG_HOME"], "revolver", "chain.json"),
 rc, d, c = doctor(env)
 ok("13 all blocks off: no_enabled_blocks, exit 1", rc == 1 and c["chain"]["code"] == "no_enabled_blocks", d)
 
-# 15. revo init: a chain from CLIs in PATH; without --yes a preview; an existing config is refused
-env, reg, dest = home()
+# 15. revo init: a chain from CLIs in PATH (agy is never offered); without --yes a preview; an existing config is
+# refused
+env, reg, dest = home(agy_on=False)
 cfg = os.path.join(env["XDG_CONFIG_HOME"], "revolver", "chain.json")
 only = os.path.join(W, "only-codex-claude")
 os.makedirs(only, exist_ok=True)
@@ -238,7 +273,7 @@ for name in ("codex", "claude"):
         os.symlink(os.path.join(STUB, name), os.path.join(only, name))
 env["PATH"] = f"{only}:/usr/bin:/bin"
 rc, out = revo(env, "init")
-ok("15 init without --yes: preview, no file", rc == 0 and "--yes" in out and "не найдены: agy" in out
+ok("15 init without --yes: preview, no file, agy not offered", rc == 0 and "--yes" in out and "agy" not in out
    and not os.path.exists(cfg), out)
 rc, out = revo(env, "init", "--yes")
 data = json.load(open(cfg)) if os.path.exists(cfg) else {}
@@ -247,10 +282,18 @@ ok("15 init --yes: codex first, claude after any failure, model default",
    == [("codex", "default", "-"), ("claude", "default", "any_fail")], (out, data))
 rc, out = revo(env, "init", "--yes")
 ok("15 init with an existing config: config_exists, exit 2", rc == 2 and "уже есть" in out, out)
-env, reg, dest = home()
+env, reg, dest = home(agy_on=False)
 env["PATH"] = "/usr/bin:/bin"
 rc, out = revo(env, "init", "--yes")
 ok("15 init without CLIs: cli_missing, exit 2", rc == 2, out)
+only = os.path.join(W, "only-agy")
+os.makedirs(only, exist_ok=True)
+if not os.path.exists(os.path.join(only, "agy")):
+    os.symlink(os.path.join(STUB, "agy"), os.path.join(only, "agy"))
+env["PATH"] = f"{only}:/usr/bin:/bin"
+rc, out = revo(env, "init", "--yes")
+ok("15 init with only agy in PATH: cli_missing, nothing written", rc == 2
+   and not os.path.exists(os.path.join(env["XDG_CONFIG_HOME"], "revolver", "chain.json")), out)
 
 # 11. the hook source file is missing: status hook_source_missing; install raises ConfigError, not a traceback
 env, reg, dest = home()

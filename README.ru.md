@@ -127,10 +127,14 @@ gcloud config set project <id-проекта>
 revo add vertex gemini-3.8-flash high
 ```
 
-**agy (Google Antigravity) отключён.** Условия Google запрещают управлять agy из сторонних программ на
-потребительских тарифах, за это уже блокировали аккаунты. Движок `agy` и обёртка `agy-review` agy не запускают:
-блок agy сразу отказывает (цепочка идёт дальше, как при сбое Gemini), `agy-review` выходит с кодом 1. Код движка
-остался, только чтобы загружались старые конфиги.
+**agy (Google Antigravity)** — немодифицированный CLI без интерфейса (`agy -p … --mode plan`) по вашей подписке
+Antigravity; условия Google (раздел 6) это и вызов из другой оболочки разрешают. OAuth-токены Antigravity revo не
+трогает. agy — только по явному выбору (`revo add agy …`): в умолчаниях выключен, `revo init` его не предлагает,
+блоку agy нужен хук ревью agy (ниже). Изменение с секретным файлом agy не отдаётся. Каждый прогон получает свои
+правила разрешений (`--settings`: команды ревью, секретные каталоги домашнего каталога закрыты), так что ваши
+«разрешить всегда» в обычном agy в ревью не попадают, а вызов инструмента, на который хук не ответил (при сбое хука
+agy его пропускает), лишает прогон статуса ревью. Если условия снова изменятся, `BLOCKED = True` в
+`revolver/engines/agy.py` выключает agy насовсем: блок agy сразу отказывает, `agy-review` выходит с кодом 1.
 
 ## Автоматический режим
 
@@ -186,7 +190,7 @@ revo rounds [N]                              прогонов ревью на к
 revo stats [--json] [--days N] [--all]       ревью из журнала --auto: уровни, модели, сбои, 429, время, токены
 revo missing [ask|note]                      обязательный без ревью: коммит ждёт / коммит с примечанием
 revo doctor [--json]                         готова ли цепочка: конфиг, CLI, хуки ревьюеров (1 — есть проблемы)
-revo hook install [--yes]                    хук ревью agy (agy отключён) в ~/.gemini/config/hooks.json (без --yes — показать)
+revo hook install [--yes]                    хук ревью agy в ~/.gemini/config/hooks.json (без --yes — показать)
 ```
 
 `--hard` просит состязательное ревью (изменения данных, миграции, деньги, удаления), где движок это умеет.
@@ -211,7 +215,7 @@ revo hook install [--yes]                    хук ревью agy (agy откл
 
 ## Цепочка
 
-Встроенные умолчания — `codex` → `claude` → `agy` (выключен: agy отключён), у всех модель `default` (флаг модели не
+Встроенные умолчания — `codex` → `claude` → `agy` (выключен: нужны подписка Antigravity и хук ревью), у всех модель `default` (флаг модели не
 передаётся, CLI берёт свою) и effort `high`; при любом сбое ревью переходит к следующему блоку. `revo init`
 собирает то же из CLI, найденных в `PATH`.
 
@@ -259,7 +263,7 @@ revo hook install [--yes]                    хук ревью agy (agy откл
 
 | Поле | Значение |
 |---|---|
-| `chain` | блоки по порядку: `id` (буквы, цифры, `._-`), `engine` (`codex`, `claude`, `gemini`, `vertex`, `agy` — отключён), `model` (`default` или имя из букв, цифр, `._-`; у gemini и vertex `default` — это `gemini-3.8-flash`), `effort` (codex и claude: low/medium/high/xhigh/max; gemini и vertex: low/medium/high и xhigh, где модель его принимает, — глубина размышлений; agy: low/medium/high, дописывается к имени модели), `on`, `role`, `takes_over`, `project` (только vertex: проект Google Cloud, через который идёт и которому выставляется счёт) |
+| `chain` | блоки по порядку: `id` (буквы, цифры, `._-`), `engine` (`codex`, `claude`, `gemini`, `vertex`, `agy`), `model` (`default` или имя из букв, цифр, `._-`; у gemini и vertex `default` — это `gemini-3.8-flash`), `effort` (codex и claude: low/medium/high/xhigh/max; gemini и vertex: low/medium/high и xhigh, где модель его принимает, — глубина размышлений; agy: low/medium/high, дописывается к имени модели), `on`, `role`, `takes_over`, `project` (только vertex: проект Google Cloud, через который идёт и которому выставляется счёт) |
 | `limit_max_wait_min` | сколько минут самое большее записанный лимит аккаунта держит движок в стороне (30) |
 | `review_timeout_min` | сколько минут самое большее идёт одно ревью codex или claude (30, от 1 до 240); потом его группа процессов завершается, и ревью подхватывает запасной `any_fail` |
 | `review_rounds` | прогонов ревью на коммит для правил агента (2); одно число на всю цепочку, доверенный `.revolver.json` может задать своё |
@@ -303,7 +307,7 @@ revo missing note                   неполное ревью: коммит с
 `~/.config/revolver/trusted.json`, любая правка файла снимает доверие; `revo untrust` снимает его явно. О
 недоверенном файле revo пишет в stderr, о применённом — ещё и в последней строке.
 
-**Хук ревью agy (agy отключён, хук оставлен для старых установок).** Без хука ревьюер agy может читать файлы вне
+**Хук ревью agy.** Без хука ревьюер agy может читать файлы вне
 репозитория, поэтому блок agy не запускается, пока в `~/.gemini/config/hooks.json` нет записи с matcher `.*`,
 чей файл совпадает по sha256 с `revolver/hookscripts/agy-review-hook.py` из пакета; устаревшая копия тоже не
 считается. Цепочка тогда идёт дальше, как при сбое Gemini. `revo doctor` проверяет хук. `revo hook install`
@@ -317,7 +321,7 @@ revo missing note                   неполное ревью: коммит с
   `revolver/state.py`; `revolver/models.py` — списки моделей для `revo models`; `revolver/auto.py` — уровни,
   секреты и журнал `--auto`; `revolver/stats.py` — `revo stats`; `revolver/githook.py` — хук pre-push;
   `revolver/rule.py` — `revo rule`; `revolver/engines/` — адаптеры codex, claude, gemini (API), vertex (Vertex
-  AI) и agy (отключён); `revolver/hookscripts/` — хуки только-чтения для agy и claude.
+  AI) и agy; `revolver/hookscripts/` — хуки только-чтения для agy и claude.
 - `contrib/claude-code/` — подключение к Claude Code: пример правила для CLAUDE.md и обёртки для совместимости.
 - `tests/` — только заглушки CLI, без сети: `bash tests/test_revo.sh`, `python3 tests/test_json.py`,
   `python3 tests/test_hook.py`, `python3 tests/test_hook_env.py`, `python3 tests/test_hook_claude.py`,

@@ -113,6 +113,59 @@ DENY = [
 ]
 
 if __name__ == "__main__":   # tests/test_hook_claude.py reuses the ALLOW/DENY lists
-    ask = hook("run_command", {"CommandLine": "cat a.php"}, env=dict(ENV, AGY_REVIEW=""))
+    import subprocess
+    from hook_sandbox import HOOK, PY
+
+    def raw(data):   # odd input: the hook must answer deny, never crash (agy lets a crashed hook's call through)
+        p = subprocess.run([PY, "-I", HOOK], input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=ENV)
+        return json.loads(p.stdout).get("decision") if p.returncode == 0 else "crash: " + p.stderr.decode()[-300:]
+
+    # the agy permission rules (revolver/engines/agy.py COMMANDS) name exactly the hook's commands
+    import importlib.util
+    import os
+    import sys
+    import tempfile
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    from revolver.engines import agy
+    spec = importlib.util.spec_from_file_location("agy_hook", HOOK)
+    h = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(h)
+    want = ({f"git {g}" for g in h.GIT_SUBS - {"submodule"}} | {"git submodule status", "sed -n", "php -l"}
+            | set(h.SPECS))
+    rules = ("agy COMMANDS match the hook", sorted(want), sorted(agy.COMMANDS))
+
+    # the run log revo checks after the run: conversation and step of every answered call
+    with tempfile.TemporaryDirectory() as d:
+        runlog = os.path.join(d, "run.jsonl")
+        p = subprocess.run([PY, "-I", HOOK], input=json.dumps({
+            "toolCall": {"name": "read_file", "args": {"Path": f"{REPO}/a.php"}}, "workspacePaths": [REPO],
+            "conversationId": "c9", "stepIdx": 7}).encode(), stdout=subprocess.PIPE, env=dict(ENV, REVO_AGY_RUNLOG=runlog))
+        logged = open(runlog).read() if os.path.exists(runlog) else ""
+        # the answer cannot be delivered (agy closed the pipe): no run log record, so revo sees the call as unanswered
+        if os.path.exists(runlog):
+            os.remove(runlog)
+        r, w = os.pipe()
+        os.close(r)
+        subprocess.run([PY, "-I", HOOK], input=json.dumps({
+            "toolCall": {"name": "read_file", "args": {"Path": f"{REPO}/a.php"}}, "workspacePaths": [REPO],
+            "conversationId": "c9", "stepIdx": 8}).encode(), stdout=w, stderr=subprocess.DEVNULL,
+            env=dict(ENV, REVO_AGY_RUNLOG=runlog))
+        os.close(w)
+        undelivered = open(runlog).read() if os.path.exists(runlog) else ""
+    order = ("run log: nothing when the answer is not delivered", "", undelivered)
+    runrec = ("run log: conversation and step", {"conv": "c9", "step": 7, "decision": "allow"},
+              json.loads(logged) if logged.count("\n") == 1 else logged)
+
+    nodec = hook("run_command", {"CommandLine": "cat ~/.ssh/id_rsa"}, env=dict(ENV, AGY_REVIEW=""))
     rgc = hook("run_command", {"CommandLine": "rg -n echo src"}, env=dict(ENV, RIPGREP_CONFIG_PATH="/x/rgrc"))
-    check("hook", ALLOW, DENY, [("without AGY_REVIEW", "ask", ask), ("rg with RIPGREP_CONFIG_PATH", "deny", rgc)])
+    check("hook", ALLOW, DENY, [rules, runrec, order, ("without AGY_REVIEW: no decision", "pass", nodec),
+                                ("rg with RIPGREP_CONFIG_PATH", "deny", rgc),
+                                ("invalid JSON input", "deny", raw(b"{not json")),
+                                ("input not an object", "deny", raw(b"[1, 2]")),
+                                ("toolCall not an object", "deny", raw(b'{"toolCall": "x"}')),
+                                ("lone surrogate in a command (logged)", "deny",
+                                 raw(b'{"toolCall": {"name": "run_command", "args": {"CommandLine": "cat /etc/passwd \\ud800"}}}')),
+                                # here the surrogate reaches the reason, so the answer itself must be printed as ASCII
+                                ("lone surrogate in the reason", "deny", raw(json.dumps(
+                                    {"toolCall": {"name": "run_command", "args": {"CommandLine": "git diff --\ud800"}},
+                                     "workspacePaths": [REPO]}).encode()))])

@@ -236,7 +236,7 @@ def _changes(target: Target, root: str) -> tuple[list[str], list[str], list[str]
         rng, new = [f"{target.ref}...HEAD"], []
         _, h = _git("log", "--format=%h %s", f"{target.ref}..HEAD", root=root)
         head = h.decode("utf-8", "replace")
-    else:   # range (agy-review only; agy is blocked, kept for completeness)
+    else:   # range (agy-review only)
         rng, new = [target.ref], []
         _, h = _git("log", "--format=%h %s", target.ref, root=root)
         head = h.decode("utf-8", "replace")

@@ -6,16 +6,22 @@ import atexit
 import http.server
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
 import threading
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-REVO = os.path.join(ROOT, "revo")
+SRC = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 W = tempfile.mkdtemp(prefix="revo-models.")
 atexit.register(shutil.rmtree, W, True)
+# agy is listed on a copy with it allowed, whatever the kill switch says in the source; scenario 13 checks a blocked
+# copy too (tests/tree_copy.sh)
+ROOT, BLOCKED_ROOT = os.path.join(W, "src"), os.path.join(W, "blocked")
+for dst, val in ((ROOT, "False"), (BLOCKED_ROOT, "True")):
+    subprocess.run(["bash", os.path.join(SRC, "tests", "tree_copy.sh"), SRC, dst, val], check=True)
+REVO = os.path.join(ROOT, "revo")
 
 REQS = []
 MODE = {"catalog": 200, "served": {"gemini-4-argon", "gemini-3.8-flash"}}
@@ -84,6 +90,21 @@ with open(os.path.join(STUB, "gcloud"), "w") as f:
             '[ -n "$GCLOUD_PROJECTS_FAIL" ] && exit 1; echo \'[{"projectId": '
             '"p-test-123", "name": "Test"}, {"projectId": "Bad/Id", "name": "x"}]\';;\n'
             '  *) exit 2;;\nesac\n')
+# stub agy: `agy models` lists names with the effort as a suffix, one orchestrator without it and one effort revo does
+# not know; every call is logged (only `models` may be asked)
+AGY_LOG = os.path.join(W, "agy.log")
+with open(os.path.join(STUB, "agy"), "w") as f:
+    f.write(f"""#!/bin/sh
+echo "$*" >> {shlex.quote(AGY_LOG)}
+[ "$*" = models ] || exit 2
+echo "Fetching available models..."
+# junk: only names revo drops (13)
+if [ "$STUB_AGY_MODE" = junk ]; then printf 'bad/name\\tX\\n\\tEmpty\\n'; exit 0; fi
+printf 'gemini-4-neon-high\\tGemini 4 Neon (High)\\ngemini-4-neon-low\\tGemini 4 Neon (Low)\\n'
+printf 'gemini-4-neon-max\\tGemini 4 Neon (Max)\\ngemini-pro-orchestrator\\tOrchestrator\\n'
+printf 'claude-opus-5-5-medium\\tClaude Opus 5.5 (Medium)\\n'
+""")
+os.chmod(os.path.join(STUB, "agy"), 0o755)
 # stub codex app-server: answers model/list (one hidden model, one effort revo does not know); logs every request
 with open(os.path.join(STUB, "codex"), "w") as f:
     f.write(f"""#!{sys.executable}
@@ -148,9 +169,13 @@ def js(out):
 # 1. refresh: every engine asked, the lists filtered
 rc, out, errs = revo("models", "--refresh", "--json")
 d = js(out).get("engines", {})
-ok("1 models --refresh --json: exit 0, codex/gemini/vertex refreshed, agy and claude not listed",
-   rc == 0 and {k: v["status"] for k, v in d.items()} == {"codex": "refreshed", "gemini": "refreshed",
-                                                         "vertex": "refreshed"}, out + errs)
+ok("1 models --refresh --json: exit 0, codex/agy/gemini/vertex refreshed, claude not listed",
+   rc == 0 and {k: v["status"] for k, v in d.items()} == {"codex": "refreshed", "agy": "refreshed",
+                                                         "gemini": "refreshed", "vertex": "refreshed"}, out + errs)
+ok("1 agy: only `agy models` is run", open(AGY_LOG).read() == "models\n", open(AGY_LOG).read())
+sa = {x["id"]: x["efforts"] for x in js(open(SAVED).read()).get("agy", {}).get("models", [])}
+ok("1 agy: grouped by the name without the effort suffix, unknown efforts dropped, no suffix — efforts []",
+   sa == {"gemini-4-neon": ["low", "high"], "gemini-pro-orchestrator": [], "claude-opus-5-5": ["medium"]}, sa)
 ok("1 codex: hidden and bad names dropped, built-in and new kept",
    d.get("codex", {}).get("models") == ["gpt-6.1-sol", "gpt-7-nova", "gpt-8-ultra", "gpt-8-plain", "gpt-8-junk"]
    and d.get("codex", {}).get("discovered") == ["gpt-7-nova", "gpt-8-plain", "gpt-8-junk"], out)
@@ -266,7 +291,7 @@ ok("7 models with an unknown argument: usage, exit 2", rc == 2 and js(out).get("
 
 # 8. text output
 rc, out, errs = revo("models")
-ok("8 models in text: one line per engine", rc == 0 and out.count("\n") == 3 and "codex:" in out, out + errs)
+ok("8 models in text: one line per engine", rc == 0 and out.count("\n") == 4 and "codex:" in out, out + errs)
 
 # 9. projects for the picker; the vertex block's pinned project is the one asked
 rc, out, errs = revo("models", "--refresh", "--json")
@@ -521,6 +546,36 @@ with open(SAVED, "w") as f:
 rc, out, errs = revo("models", "--json")
 ok("12 vertex: a block without a project resolving to the fetched one (gcloud's) counts: fetched again",
    rc == 0 and js(out).get("engines", {}).get("vertex", {}).get("status") == "refreshed", out + errs)
+
+# 13. agy: a chain model with the effort suffix is matched by its name in the list; a list of junk names fails and
+# keeps the saved one; a blocked agy is not asked at all
+rc, out, errs = revo("models", "--refresh", "--json")
+with open(CHAIN, "w") as f:
+    json.dump({"version": 1, "chain": [
+        {"id": "sol", "engine": "codex", "model": "gpt-6.1-sol", "effort": "high", "role": "required", "takes_over": "-"},
+        {"id": "g1", "engine": "agy", "model": "gemini-4-neon-high", "effort": "high", "role": "fallback",
+         "takes_over": "limit"},
+        {"id": "g2", "engine": "agy", "model": "gemini-4-ghost", "effort": "high", "role": "fallback",
+         "takes_over": "limit"},
+        {"id": "g3", "engine": "agy", "model": "gemini-4-neon-medium", "effort": "high", "role": "fallback",
+         "takes_over": "limit"}]}, f)
+rc, out, errs = revo("engines", "--json")
+e = {x["name"]: x for x in js(out).get("engines", [])}
+ok("13 agy: gemini-4-neon-high is in the list as gemini-4-neon with high; an unknown model and an effort the list "
+   "lacks (neon-medium) are unavailable",
+   rc == 0 and e.get("agy", {}).get("unavailable") == ["gemini-4-ghost", "gemini-4-neon-medium"], out + errs)
+before = js(open(SAVED).read()).get("agy")
+rc, out, errs = revo("models", "--refresh", "--json", env=dict(ENV, STUB_AGY_MODE="junk"))
+ag = js(out).get("engines", {}).get("agy", {})
+ok("13 agy: only junk names — failed (bad_answer), the saved list stays",
+   rc == 0 and ag.get("status") == "failed" and ag.get("error", {}).get("code") == "bad_answer"
+   and js(open(SAVED).read()).get("agy") == before and before, out + errs)
+calls = open(AGY_LOG).read()
+p = subprocess.run([os.path.join(BLOCKED_ROOT, "revo"), "models", "--refresh", "--json"], capture_output=True,
+                   text=True, cwd="/", env=ENV)
+ok("13 agy blocked: not listed, agy models not run",
+   p.returncode == 0 and "agy" not in js(p.stdout).get("engines", {}) and open(AGY_LOG).read() == calls,
+   p.stdout + p.stderr)
 
 print(f"total: {PASS} ok, {FAIL} fail (test directory: {W})")
 sys.exit(1 if FAIL else 0)

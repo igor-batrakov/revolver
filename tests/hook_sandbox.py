@@ -78,7 +78,9 @@ def hook(name, args, env=ENV, ws=REPO):
                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
     if p.returncode != 0:
         return "crash: " + p.stderr.decode()[-300:]
-    return json.loads(p.stdout)["decision"]
+    if not p.stdout.strip():
+        return "pass"   # no output: no decision, agy decides itself
+    return json.loads(p.stdout).get("decision", "no decision in JSON")
 
 
 def cmd(c, cwd=None):

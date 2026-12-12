@@ -39,7 +39,7 @@ a secret in the commits (no review is run). See the README.
 ```json
 {"schema": 2, "ok": false,
  "error": {"code": "invalid_effort", "block": "gemini", "field": "effort", "value": "max",
-           "message": "new config: block 3 — effort 'max' for agy: allowed low/medium/high"}}
+           "message": "new config: block 3 — effort 'max' for agy: allowed low/medium/high/xhigh"}}
 ```
 
 `block`, `field` and `value` are always present, `null` when they do not apply. The client translates by `code`;
@@ -80,7 +80,7 @@ arguments to `ls`, `status`, `engines`, `version`, `doctor` give `usage`. An une
 | `hook_install_failed` | the hook was written, but the check after writing failed |
 | `registry_changed` | exit 4: `hooks.json` changed during `revo hook install`; someone else's edit was not overwritten, retry |
 | `not_git`, `no_enabled_blocks`, `no_required_blocks` | review only: not a git repository; no enabled blocks; no enabled required block (`apply` allows such a chain, `doctor` reports it) |
-| `agy_disabled` | exit 1: the `agy-review` wrapper (`REVO_AS=agy-review`) — agy is disabled and never started (README) |
+| `agy_disabled` | exit 1: the `agy-review` wrapper (`REVO_AS=agy-review`) while agy is switched off in code (`BLOCKED`, README) — agy is not started |
 | `config_exists`, `cli_missing` | `revo init`: a config already exists; no reviewer CLI in `PATH` |
 | `internal` | an unexpected revo crash (a bug in revo itself); the traceback is in stderr |
 | `io_error` | the config file cannot be read or written |
@@ -188,8 +188,8 @@ contains CLI output (`tests/test_revo.sh` 45). `seen_at` is `null` for `legacy`.
   `invalid_effort` with `block`, `field: "effort"`. Untouched
   blocks are not checked again, so an edit of another field never fails because a provider dropped a level. The `claude` list is built in and includes the
   aliases `fable`, `opus`, `sonnet`, `haiku`: Claude Code resolves them to the latest model of the family.
-- For `agy` the effort is appended to the model name (`gemini-3.8-flash` + `high`); `chain` stores the model
-  without it.
+- For `agy` the effort is appended to the model name (`gemini-4-neon` + `high`); `chain` stores the model
+  without it. Its efforts per model come from `agy models`, which lists the names with the suffix.
 - `installed` and `path` come from looking for the CLI file (it is not run): the absolute `PATH` entries, then
   `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin`. `gemini` (the Gemini API) has no CLI: `installed` means an
   API key is found (`GEMINI_API_KEY` or the macOS keychain, read without the network), `path` is always null.
@@ -221,8 +221,9 @@ picker opens. It goes to the network and runs the engine CLI, so it can take ten
   no gcloud). Exit code 0 in all these cases; `usage` for unknown arguments.
 - Sources, none of which calls a model or is billed: `codex` — `model/list` of `codex app-server` (hidden models
   left out); `vertex` — the Google model catalog, text models only, each kept only if `countTokens` answers at
-  `global`; `gemini` — `GET /models` with the key in the header, models with `generateContent`. `claude` has no
-  list to ask (built in, see above); `agy` is never run.
+  `global`; `gemini` — `GET /models` with the key in the header, models with `generateContent`. `agy` — `agy models`
+  (lists, runs no model), names grouped without the effort suffix, a name without one is `unusable`. `claude` has
+  no list to ask (built in, see above).
 - `vertex` asks in the `project` of the chain's vertex block (an enabled one first), otherwise in the default project
   (see `ls`). Its entry also has `projects` (as in `engines`), from `gcloud projects list`.
 
@@ -296,11 +297,13 @@ if another session edited the config in between, the result is exit 4, not an ed
 
 `ok` means the command ran. Whether the chain is ready is in `healthy`, with exit code 0 or 1. Checks: `config`,
 `trust` (a note only), `chain` (`no_enabled_blocks`, `no_required_blocks`), `engine:<engine>` for an enabled
-engine that never runs (`agy_disabled`: agy is blocked, whatever is installed; its usual `cli:` and `hook:` rows
+engine that never runs (`agy_disabled`: agy is switched off in code, whatever is installed; its usual `cli:` and `hook:` rows
 are given too), `cli:<engine>` for enabled engines with a CLI, `key:gemini` for an enabled gemini engine
 (`key_missing`; the detail says where the key comes from, never the key), `auth:vertex` for an enabled vertex engine
 (`auth_missing`: no `gcloud` in `PATH`; gcloud is not run), `hook:agy` (`hook_missing`, `hook_stale`,
-`registry_invalid`, `hook_source_missing`), `hook:claude`, `model:<id>` for an enabled block whose model the
+`hook_probe_failed`: the installed hook did not answer deny on a test call within half its entry timeout — the only
+`doctor` row that runs something, the hook command itself, not an engine CLI; `registry_invalid`,
+`hook_source_missing`), `hook:claude`, `model:<id>` for an enabled block whose model the
 provider's saved list lacks (`model_unavailable`, from the file `revo models` saved, offline). Extra rows `hook:agy:<entry>` with `ok: true` point at
 stale registry entries that can be removed.
 

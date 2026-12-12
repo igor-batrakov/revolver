@@ -13,7 +13,9 @@ import os
 import re
 import shlex
 import shutil
+import subprocess
 import sys
+import tempfile
 import time
 
 from .config import ConfigError, write_atomic
@@ -22,6 +24,7 @@ from .i18n import tr
 SRC = os.path.join(os.path.dirname(os.path.realpath(__file__)), "hookscripts", "agy-review-hook.py")
 ENTRY = "revolver-agy-review"
 MATCHER = ".*"
+PROBE_TIMEOUT = 5   # seconds: half of the timeout install writes into the registry entry
 
 
 def registry_path() -> str:
@@ -60,14 +63,14 @@ def _registry() -> tuple[bytes | None, dict]:
 
 
 def _commands(data: dict):
-    """(entry name, matcher, command) for every PreToolUse hook in the registry."""
+    """(entry name, matcher, command, timeout) for every PreToolUse hook in the registry."""
     for name, entry in data.items():
         groups = entry.get("PreToolUse") if isinstance(entry, dict) else None
         for g in groups if isinstance(groups, list) else []:
             hooks = g.get("hooks") if isinstance(g, dict) else None
             for h in hooks if isinstance(hooks, list) else []:
                 if isinstance(h, dict) and h.get("type") == "command" and isinstance(h.get("command"), str):
-                    yield name, g.get("matcher"), h["command"]
+                    yield name, g.get("matcher"), h["command"], h.get("timeout")
 
 
 def _words(command: str) -> list[str]:
@@ -102,8 +105,10 @@ def _runs(command: str) -> str | None:
     return words[2] if ok else None
 
 
-def status() -> dict:
-    """{"ok", "code", "message", "hook", "stale"}: hook is the active hook file, stale the entries with a stale copy."""
+def status(check: bool = False) -> dict:
+    """{"ok", "code", "message", "hook", "stale"}: hook is the active hook file, stale the entries with a stale copy.
+    With check the matching entries are also run on a test call (probe()): since agy 1.5.25 a hook that fails lets
+    the call through, so an entry counts only if one of them answers deny."""
     src = _sha(SRC)
     if src is None:
         return {"ok": False, "code": "hook_source_missing", "message": tr(f"нет {SRC}", f"missing {SRC}"), "hook": None, "stale": []}
@@ -111,14 +116,25 @@ def status() -> dict:
         _, data = _registry()
     except ConfigError as e:
         return {"ok": False, "code": e.code, "message": str(e), "hook": None, "stale": []}
-    hook, stale = None, []
-    for name, matcher, command in _commands(data):
+    found, stale = [], []
+    for name, matcher, command, timeout in _commands(data):
         run = _runs(command)
         if run and _sha(run) == src and matcher == MATCHER:
-            hook = hook or run
+            found.append((run, command, timeout))
         elif any(os.path.basename(s) == os.path.basename(SRC) for s in _scripts(command)):
             stale.append(name)
-    if hook:
+    if found and check:
+        working = [f for f in found if probe(f[1], f[2])]
+        if not working:
+            return {"ok": False, "code": "hook_probe_failed",
+                    "message": tr(f"хук {found[0][0]} не отказал на пробном вызове (не запускается, падает или не "
+                                  "успевает в timeout записи)",
+                                  f"hook {found[0][0]} did not refuse a test call (does not start, crashes or does not "
+                                  "answer within the entry's timeout)"),
+                    "hook": None, "stale": stale}
+        found = working
+    if found:
+        hook = found[0][0]
         return {"ok": True, "code": "ok", "message": tr(f"хук {hook}", f"hook {hook}"), "hook": hook, "stale": stale}
     if stale:
         return {"ok": False, "code": "hook_stale",
@@ -129,6 +145,38 @@ def status() -> dict:
                 "hook": None, "stale": stale}
     return {"ok": False, "code": "hook_missing", "message": tr(f"хука ревью нет в {registry_path()}", f"no review hook in {registry_path()}"), "hook": None,
             "stale": []}
+
+
+def _probe_env(d: str) -> dict:
+    """The hook's environment for the test call: git does not look above d (a TMPDIR inside a repository would make
+    d/outside.txt a repository file) and a run log of an outer revo is not written to."""
+    env = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE", "REVO_AGY_RUNLOG")}
+    return dict(env, AGY_REVIEW="1", HOME=d, GIT_CEILING_DIRECTORIES=d)
+
+
+def probe(command: str, timeout) -> bool:
+    """True when the hook command, run as agy runs it in a review (AGY_REVIEW=1), refuses a read outside the workspace
+    within half the entry's timeout. The sha check alone is not enough: an interpreter that is there but does not
+    start (xcrun with a wrong DEVELOPER_DIR), or a timeout too short for it, would leave the reviewer unguarded.
+    The call runs in a fresh temporary directory with HOME there too: the answer does not depend on the reviewed
+    repository (a symlinked .env or .git/config, a cwd under agy's brain) and the hook's log stays untouched."""
+    limit = PROBE_TIMEOUT
+    if isinstance(timeout, (int, float)) and not isinstance(timeout, bool):
+        limit = min(limit, timeout / 2)   # a margin: real calls (rg over the tree) take longer than this one
+    if limit <= 0:
+        return False
+    with tempfile.TemporaryDirectory(prefix="revo-probe-") as d:
+        d = os.path.realpath(d)
+        ws = os.path.join(d, "ws")
+        os.mkdir(ws)
+        payload = json.dumps({"toolCall": {"name": "read_file", "args": {"Path": os.path.join(d, "outside.txt")}},
+                              "workspacePaths": [ws]}).encode()
+        try:
+            p = subprocess.run(_words(command), input=payload, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                               env=_probe_env(d), cwd=ws, timeout=limit)
+            return p.returncode == 0 and json.loads(p.stdout).get("decision") == "deny"
+        except (OSError, ValueError, AttributeError, IndexError, subprocess.TimeoutExpired):
+            return False
 
 
 def plan() -> dict:
@@ -166,7 +214,7 @@ def install() -> dict:
         write_atomic(p["registry"], (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode())
     except OSError as e:
         raise ConfigError(tr("установка хука: ", "hook install: ") + f"{e.strerror or e}", "io_error")
-    st = status()
+    st = status(check=True)
     if not st["ok"]:
         raise ConfigError(tr("хук записан, но проверка не прошла: ", "the hook was written, but the check failed: ") + st["message"], "hook_install_failed")
     return {**p, "backup": backup, "stale": st["stale"]}

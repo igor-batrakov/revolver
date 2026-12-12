@@ -48,7 +48,7 @@ revo rounds [N]                              сколько прогонов р�
 revo stats [--json] [--days N] [--all]       ревью по журналу --auto: уровни, модели, отказы, 429, время, токены
 revo missing [ask|note]                      обязательный без ревью: ждать вашего решения / коммит с примечанием
 revo doctor [--json]                         готова ли цепочка: конфиг, CLI, хуки ревьюеров (1 — есть проблемы)
-revo hook install [--yes]                    хук ревью agy (agy отключён) в ~/.gemini/config/hooks.json (без --yes — показать)
+revo hook install [--yes]                    хук ревью agy в ~/.gemini/config/hooks.json (без --yes — показать)
 Язык: REVO_LANG=ru|en > lang в chain.json > LANG. Коды: 0 — ревью есть за каждого обязательного; 1 — ревью не
 выполнено, решение за вами; 3 — ревью неполное (revo missing); 2 — ошибка запуска или проверки; 4 — конфиг
 изменился (base не совпал); 5 — конфиг занят другой правкой; 6 — в коммитах секрет (--auto, level, pre-push).""",
@@ -76,7 +76,7 @@ revo rounds [N]                              review rounds per commit (default 2
 revo stats [--json] [--days N] [--all]       reviews from the --auto journal: levels, models, failures, 429, time, tokens
 revo missing [ask|note]                      required block without a review: the commit waits / commit with a note
 revo doctor [--json]                         is the chain ready: config, CLIs, reviewer hooks (1 — problems)
-revo hook install [--yes]                    agy review hook (agy is disabled) in ~/.gemini/config/hooks.json (without --yes — preview)
+revo hook install [--yes]                    agy review hook in ~/.gemini/config/hooks.json (without --yes — preview)
 Language: REVO_LANG=ru|en > lang in chain.json > LANG. Exit codes: 0 — a review for every required block;
 1 — no review, your call; 3 — incomplete review (revo missing); 2 — launch or validation error; 4 — config changed
 (base mismatch); 5 — config busy; 6 — a secret in the commits (--auto, level, pre-push).""")
@@ -838,7 +838,7 @@ def cmd_doctor(as_json: bool) -> int:
             check(f"cli:{e}", path is not None, path or tr(f"{e} не найден в PATH", f"{e} not found in PATH"),
                   "cli_missing")
         if "agy" in engines:
-            st = hooks.status()
+            st = hooks.status(check=True)
             check("hook:agy", st["ok"], st["message"] + ("" if st["ok"] else " — revo hook install"), st["code"])
             # with a bad hook the stale entries are already named in its message
             for name in st["stale"] if st["ok"] else []:
@@ -888,7 +888,7 @@ def cmd_hook(rest: list[str]) -> int:
         return cmd_prepush_hook("--yes" in rest)
     if not rest or rest[0] != "install" or set(rest[1:]) - {"--yes"}:
         raise Usage("revo hook install [--yes] | revo hook pre-push [--yes]")
-    st = hooks.status()
+    st = hooks.status(check=True)
     if st["ok"]:
         print(tr(f"хук agy уже установлен: {st['hook']}", f"agy hook already installed: {st['hook']}"))
         return 0
@@ -1024,7 +1024,8 @@ def cmd_edit(cmd: str, rest: list[str]) -> int:
     return 0
 
 
-INIT_ORDER = ("codex", "claude") + (() if agy.BLOCKED else ("agy",))
+# agy is not offered: it needs an Antigravity plan and the review hook, an explicit choice (revo add)
+INIT_ORDER = ("codex", "claude")
 
 
 def cmd_init(rest: list[str]) -> int:
@@ -1050,9 +1051,6 @@ def cmd_init(rest: list[str]) -> int:
     missing = [e for e in INIT_ORDER if e not in found]
     if missing:
         print(tr("не найдены: ", "not found: ") + ", ".join(missing))
-    if "agy" in found and not hooks.status()["ok"]:
-        print(tr("для agy нужен хук ревью: revo hook install (без него Gemini не запускается)",
-                 "agy needs the review hook: revo hook install (Gemini does not run without it)"))
     if "--yes" not in rest:
         print(tr(f"ничего не записано — повторите с --yes, конфиг: {p}",
                  f"nothing written — repeat with --yes, config: {p}"))

@@ -44,8 +44,9 @@ DEFAULTS = {
         {"id": "codex", "engine": "codex", "model": "default", "effort": "high", "on": True, "takes_over": "-"},
         {"id": "claude", "engine": "claude", "model": "default", "effort": "high", "on": True,
          "takes_over": "any_fail"},
-        # off while agy is blocked (engines/agy.py): a chain without a config does not even try it
-        {"id": "agy", "engine": "agy", "model": "default", "effort": "high", "on": not agy.BLOCKED,
+        # off: agy needs an Antigravity plan and the review hook (revo hook install), so it is only an explicit
+        # choice; a constant, so the "defaults" base of apply never means two different chains
+        {"id": "agy", "engine": "agy", "model": "default", "effort": "high", "on": False,
          "takes_over": "any_fail"},
     ],
     # reviewers in parallel with the main one; not supported yet

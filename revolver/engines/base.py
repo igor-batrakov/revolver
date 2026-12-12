@@ -40,6 +40,7 @@ class Result:
     until: int | None = None  # until when the engine is limited (only when the CLI said so)
     reset_at: str = ""       # reset time as the CLI wrote it
     too_big: bool = False    # kind=fail, but the change is over the engine's size limit: limit fallbacks take it over
+    stopped: bool = False    # the run hit the time ceiling or was cancelled: no retry
     # gemini/vertex: the outcome of each HTTP attempt (a status code or "network" / "timeout" / "cut"), e.g. [429, 200]
     http_attempts: list = field(default_factory=list)
     # gemini/vertex: usageMetadata of an HTTP 200 answer, also when it is not a review (Google billed it):
@@ -132,7 +133,7 @@ def _cancelled_here() -> tuple[int, str, str]:
 
 
 def capture_reviewer(argv: list[str], env: dict | None = None, cwd: str | None = None,
-                     timeout: int | None = None) -> tuple[int, str, str]:
+                     timeout: int | None = None, stdin_null: bool = True) -> tuple[int, str, str]:
     """capture for a reviewer CLI with a time limit: (exit code, output, stopped), stopped is "" — finished,
     "timeout" or "cancel". On the timeout the whole process group gets SIGTERM, then SIGKILL; subprocess.run(timeout=)
     would kill only the CLI itself and then wait for the output its children still hold. The caller checks stopped
@@ -145,7 +146,7 @@ def capture_reviewer(argv: list[str], env: dict | None = None, cwd: str | None =
             return _cancelled_here()
         try:
             p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, cwd=cwd,
-                                 stdin=subprocess.DEVNULL, start_new_session=True)
+                                 stdin=subprocess.DEVNULL if stdin_null else None, start_new_session=True)
         except OSError as e:
             if cancelled():
                 return _cancelled_here()

@@ -3,8 +3,11 @@
 
 Why: in `agy -p` a call outside permissions.allow is not refused but needs confirmation; there is nobody to ask,
 and agy aborts the whole run. The hook answers with an explicit allow or deny with a reason, so the model gets the
-refusal and goes on with the review. Active only with AGY_REVIEW=1; an interactive agy gets "ask", the usual
-prompt. The answer always has "decision": agy 1.4 treats an empty answer as a refusal without a reason.
+refusal and goes on with the review. Active only with AGY_REVIEW=1. Any other agy gets an empty answer, no decision:
+agy 1.5.27 then leaves the call to its own permissions and other hooks. "{}" is not that: agy 1.5.27 refuses the
+call (checked with agy -p). "ask" there (as for agy 1.4) made agy 1.5.27+ prompt on every call, "always allow"
+included. Since 1.5.25 a hook that fails, times out or prints invalid JSON
+lets the call through, so in a review every failure of this script still ends in an explicit deny.
 
 Rules in settings.json (command(cat), command(rg)…) check only the start of a command, and a hook that repeats them
 lets through:
@@ -453,23 +456,38 @@ def decide(name: str, args: dict, workspace: str):
 
 def main():
     if os.environ.get("AGY_REVIEW") != "1":
-        print('{"decision": "ask"}')
-        return
-    data = json.load(sys.stdin)
-    call = data.get("toolCall") or {}
-    workspace = os.path.realpath((data.get("workspacePaths") or [os.environ.get("PWD", "/")])[0])
+        return   # no output: no decision (see the docstring)
+    call, data = {}, {}
     try:
+        data = json.load(sys.stdin)
+        call = data.get("toolCall") or {}
+        workspace = os.path.realpath((data.get("workspacePaths") or [os.environ.get("PWD", "/")])[0])
         target, out = decide(call.get("name", ""), call.get("args") or {}, workspace)
-    except Exception as e:  # a hook failure is a refusal, not a silent allow
+    except Exception as e:  # a hook failure is a refusal: agy would let a crashed hook's call through
         target, out = "", deny(f"Internal check error: {type(e).__name__}. Go on with the review using the repository files.")
+    if not isinstance(call, dict):
+        call = {}
+    # the answer first, the run log record last (below).
+    # ASCII escapes: printing must not fail on a lone surrogate or an ASCII locale, or agy lets the call through
+    print(json.dumps(out), flush=True)
     try:
         with open(LOG, "a") as f:
             f.write(json.dumps({"tool": call.get("name"), "target": str(target)[:200],
                                 "decision": out.get("decision", "pass")}, ensure_ascii=False) + "\n")
-    except OSError:
+    except (OSError, ValueError):   # ValueError: UnicodeEncodeError on a lone surrogate or an ASCII locale
         pass
-    print(json.dumps(out, ensure_ascii=False))
-
+    runlog = os.environ.get("REVO_AGY_RUNLOG")
+    if runlog:
+        # revo checks after the run that every tool call agy reports was answered here (a failed hook lets it
+        # through). The last thing the hook does: a hook killed by agy's timeout before it exits (in the log write
+        # above, say) leaves no record, so its call counts as unanswered
+        try:
+            with open(runlog, "a") as f:
+                f.write(json.dumps({"conv": data.get("conversationId") if isinstance(data, dict) else None,
+                                    "step": data.get("stepIdx") if isinstance(data, dict) else None,
+                                    "decision": out.get("decision")}) + "\n")
+        except (OSError, ValueError):
+            pass
 
 if __name__ == "__main__":
     main()

@@ -6,9 +6,9 @@ SRC=$(cd "$(dirname "$0")/.." && pwd)
 W=$(mktemp -d "${TMPDIR:-/tmp}/revo-test.XXXXXX")
 # the test directory is removed on exit, even after a failure
 trap 'rm -rf "$W"' EXIT
-# agy is blocked in the real tree (engines/agy.py): the scenarios run on an unblocked copy, scenario 52 on $SRC
+# the scenarios run on a copy with agy allowed (tests/tree_copy.sh), scenario 52 on a copy with the kill switch on
 ROOT="$W/src"
-bash "$SRC/tests/unblocked_tree.sh" "$SRC" "$ROOT" || exit 1
+bash "$SRC/tests/tree_copy.sh" "$SRC" "$ROOT" || exit 1
 # review logs (codex-review-<pid>-….log) go to the test directory, not the shared $TMPDIR; a trailing slash as on macOS
 mkdir -p "$W/tmp"; export TMPDIR="$W/tmp/"
 mkdir -p "$W/home/.claude/bin" "$W/home/.claude/state" "$W/stub" "$W/repo" "$W/xdg/config" "$W/xdg/state"
@@ -64,15 +64,49 @@ esac
 echo "codex"; echo "Замечаний нет (codex)"; exit 0'
 mk agy '#!/bin/bash
 echo "agy $*" >> '"$LOG"'
+# revo asks for stream-json: the answer comes as a final result event, as agy prints it
+answer() { case " $* " in *" --output-format stream-json "*) printf "{\"event\": \"result\", \"result\": {\"status\": \"SUCCESS\", \"response\": \"%s\"}}\n" "$ANSWER";; *) echo "$ANSWER";; esac; }
 echo "agy rgcfg=${RIPGREP_CONFIG_PATH:-}" >> '"$W"'/rg-env.txt
 case "$(cat '"$W"'/agy.mode)" in
   fail) echo "quota exhausted"; exit 1;;
-  noformat) echo "Ожидаю ответа субагента"; exit 0;;
+  noformat) ANSWER="Ожидаю ответа субагента" answer "$@"; exit 0;;
   perm) if [ ! -s '"$W"'/agy.perm-done ]; then echo 1 > '"$W"'/agy.perm-done; echo "no output produced: \"command\" permission"; exit 1; fi;;
+  # the review hook disappears during the run that failed on a permission (53): the retry must not start
+  permunhook) echo "{}" > '"$W"'/home/.gemini/config/hooks.json; echo "no output produced: \"command\" permission"; exit 1;;
   noenv) [ "${AGY_REVIEW:-}" = 1 ] || { echo "нет AGY_REVIEW"; exit 1; };;
+  # stream-json as agy prints it (55): one tool call; "hooked" writes the review hook run log, "unhooked" does not
+  hooked|unhooked)
+    [ "$(cat '"$W"'/agy.mode)" = hooked ] && echo "{\"conv\": \"c1\", \"step\": 2, \"decision\": \"allow\"}" >> "$REVO_AGY_RUNLOG"
+    echo "{\"event\": \"step_update\", \"step_update\": {\"conversation_id\": \"c1\", \"step_index\": 2, \"state\": \"DONE\", \"step_type\": \"tool\", \"tool_name\": \"read_file\"}}"
+    echo "{\"event\": \"result\", \"result\": {\"conversation_id\": \"c1\", \"status\": \"SUCCESS\", \"response\": \"Замечаний нет\"}}"
+    exit 0;;
+  # events but no final SUCCESS result, while an event quotes the verdict (55)
+  noresult)
+    echo "{\"event\": \"step_update\", \"step_update\": {\"conversation_id\": \"c1\", \"step_index\": 1, \"state\": \"DONE\", \"step_type\": \"agent_response\", \"text\": \"Замечаний нет\"}}"
+    echo "{\"event\": \"result\", \"result\": {\"conversation_id\": \"c1\", \"status\": \"ERROR\", \"response\": \"Замечаний нет\"}}"
+    exit 0;;
+  # plain text without events (an agy that ignored the flag), a lone JSON error object, an event cut after a
+  # SUCCESS result (55): none is a review
+  plain) echo "Замечаний нет"; exit 0;;
+  errjson) echo "{\"status\": \"ERROR\", \"response\": \"Замечаний нет\"}"; exit 0;;
+  cutafter)
+    echo "{\"event\": \"result\", \"result\": {\"status\": \"SUCCESS\", \"response\": \"Замечаний нет\"}}"
+    printf "{\"even\n"; exit 0;;
+  # only a cut final result that still holds the verdict (55)
+  cutresult) printf "%s\n" "{\"event\": \"result\", \"result\": {\"status\": \"SUCCESS\", \"response\": \"Замечаний нет\""; exit 0;;
+  # stderr output without a newline glued before a tool event (55)
+  glued)
+    printf "warning: x{\"event\": \"step_update\", \"step_update\": {\"conversation_id\": \"c1\", \"step_index\": 2, \"step_type\": \"tool\"}}\n"
+    echo "{\"event\": \"result\", \"result\": {\"conversation_id\": \"c1\", \"status\": \"SUCCESS\", \"response\": \"Замечаний нет\"}}"
+    exit 0;;
+  # a tool event cut by other output on the same pipe (55)
+  broken)
+    echo "{\"event\": \"step_update\", \"step_update\": {\"conversation_id\": \"c1\", \"step_ind"
+    echo "{\"event\": \"result\", \"result\": {\"conversation_id\": \"c1\", \"status\": \"SUCCESS\", \"response\": \"Замечаний нет\"}}"
+    exit 0;;
   slow) sleep 2;;
 esac
-echo "Замечаний нет"; exit 0'
+ANSWER="Замечаний нет" answer "$@"; exit 0'
 mk claude '#!/bin/bash
 echo "claude $*" >> '"$LOG"'
 echo "claude rgcfg=${RIPGREP_CONFIG_PATH:-}" >> '"$W"'/rg-env.txt
@@ -492,11 +526,16 @@ echo '{}' > "$W/repo/.revolver.json"
 clear_state
 
 # 49. neutral defaults (model default): the last line names the engine
+# the built-in defaults with the agy block switched on (it is off there: an explicit choice)
+AGY_ON='{"chain": [{"id": "codex", "engine": "codex", "model": "default", "effort": "high", "on": true, "takes_over": "-"}, {"id": "claude", "engine": "claude", "model": "default", "effort": "high", "on": true, "takes_over": "any_fail"}, {"id": "agy", "engine": "agy", "model": "default", "effort": "high", "on": true, "takes_over": "any_fail"}]}'
 echo '{}' > "$CFG"
 setm ok ok ok; rv
 ok "49 default: Codex review, «Codex default» in the line, no -c model" '[ $RC -eq 0 ] && [ "$(last)" = "[revo: модель Codex default, effort high]" ] && ! grep -q "model=" "$LOG"'
 setm fail ok ok; rv
 ok "49 default: Codex failed, «Claude default» in the line" '[ $RC -eq 0 ] && [ "$(last)" = "[revo: модель Claude default — запасная, Codex default недоступна; effort high]" ] && grep -q "^claude" "$LOG" && ! grep -q -- "--model" <(grep "^claude" "$LOG")'
+setm limit ok fail; clear_state; rv
+ok "49 default: agy is off in the defaults, not called" '[ $RC -eq 1 ] && ! grep -q "^agy" "$LOG"'
+echo "$AGY_ON" > "$CFG"
 setm limit ok fail; clear_state; rv
 ok "49 default: Gemini review without effort (agy does not get one)" '[ $RC -eq 0 ] && grep -q "ревью сделал Gemini default\]$" <<<"$(last)"'
 legacy_cfg; clear_state
@@ -508,6 +547,7 @@ setm ok ok ok; clear_state; ren
 ok "50 en: the last line in English" '[ $RC -eq 0 ] && [ "$(last)" = "[revo: model Codex default, effort high]" ]'
 setm fail ok ok; clear_state; ren
 ok "50 en: Claude gets the English prompt, format «No issues found»" '[ $RC -eq 0 ] && [ "$(last)" = "[revo: model Claude default — fallback, Codex default unavailable; effort high]" ] && grep -q "^claude -p Review the code: uncommitted working-tree changes" "$LOG" && grep -q "No issues found" "$LOG" && ! grep -q "по-русски" "$LOG"'
+echo "$AGY_ON" > "$CFG"
 setm limit ok fail; clear_state; ren
 ok "50 en: Gemini gets the English prompt; «Замечаний нет» is a review too" '[ $RC -eq 0 ] && grep -q "Codex limited until .*, Claude did not answer — reviewed by Gemini default\]$" <<<"$(last)" && grep -q "^agy -p Review the uncommitted working-tree changes" "$LOG" && grep -q "Answer in English" "$LOG"'
 setm fail fail fail; clear_state; ren --hard
@@ -592,20 +632,79 @@ setm ok ok ok; clear_state; rv
 ok "51 no enabled required block: exit 2, nobody called" '[ $RC -eq 2 ] && grep -q "нет включённого обязательного" <<<"$OUT" && [ ! -s "$LOG" ]'
 legacy_cfg; clear_state
 
-# 52. the real tree (agy BLOCKED): an enabled agy block, the agy-review wrapper and AGY_* never start agy
+# 52. the kill switch (agy BLOCKED, a copy of the tree): an enabled agy block, the agy-review wrapper and AGY_* never
+# start agy
+bash "$SRC/tests/tree_copy.sh" "$SRC" "$W/blocked" True || exit 1
 setm limit ok ok; clear_state
-OUT=$(cd "$W/repo" && "$SRC/revo" 2>&1); RC=$?
+OUT=$(cd "$W/repo" && "$W/blocked/revo" 2>&1); RC=$?
 ok "52 chain with agy on: agy not called, Fable covers the Codex limit" '[ $RC -eq 0 ] && ! grep -q "^agy" "$LOG" && grep -q "agy отключён" <<<"$OUT" && grep -q "ревью сделал claude-fable-5-1" <<<"$(last)"'
 setm ok ok ok
-OUT=$(cd "$W/repo" && AGY_MODEL=gemini-4-argon-high REVO_AS=agy-review "$SRC/revo" HEAD 2>&1); RC=$?
+OUT=$(cd "$W/repo" && AGY_MODEL=gemini-4-argon-high REVO_AS=agy-review "$W/blocked/revo" HEAD 2>&1); RC=$?
 ok "52 agy-review: exit 1, agy not called" '[ $RC -eq 1 ] && [ ! -s "$LOG" ] && grep -q "agy отключён" <<<"$OUT"'
-OUT=$(cd "$W/repo" && REVO_AS=agy-review "$SRC/revo" --json 2>/dev/null); RC=$?
+OUT=$(cd "$W/repo" && REVO_AS=agy-review "$W/blocked/revo" --json 2>/dev/null); RC=$?
 ok "52 agy-review --json: exit 1, error agy_disabled in stdout" '[ $RC -eq 1 ] && [ ! -s "$LOG" ] && python3 -c "import json,sys; d=json.load(sys.stdin); sys.exit(0 if d[\"ok\"] is False and d[\"error\"][\"code\"] == \"agy_disabled\" else 1)" <<<"$OUT"'
-OUT=$(cd "$W/repo" && "$SRC/revo" doctor --json 2>/dev/null); RC=$?
+OUT=$(cd "$W/repo" && "$W/blocked/revo" doctor --json 2>/dev/null); RC=$?
 ok "52 doctor with agy on: not healthy, engine:agy agy_disabled (agy in PATH does not matter)" '[ $RC -eq 1 ] && [ ! -s "$LOG" ] && python3 -c "import json,sys; d=json.load(sys.stdin); c={x[\"name\"]: x for x in d[\"checks\"]}; sys.exit(0 if d[\"healthy\"] is False and c[\"engine:agy\"][\"code\"] == \"agy_disabled\" and \"cli:agy\" in c and \"hook:agy\" in c else 1)" <<<"$OUT"'
 setm ok ok ok; rm -f "$CFG"
-OUT=$(cd "$W/repo" && "$SRC/revo" dry 2>&1); RC=$?
+OUT=$(cd "$W/repo" && "$W/blocked/revo" dry 2>&1); RC=$?
 ok "52 built-in defaults: the agy block is off" '[ $RC -eq 0 ] && ! grep -q "^[0-9]*\. agy:" <<<"$OUT"'
+legacy_cfg; clear_state
+# the source tree itself ships with the switch off: on a Codex limit the agy block is called
+setm limit ok ok; clear_state
+OUT=$(cd "$W/repo" && "$SRC/revo" 2>&1); RC=$?
+ok "52 the source tree: agy allowed, called on the Codex limit" '[ $RC -eq 0 ] && grep -q "^agy" "$LOG" && ! grep -q "agy отключён" <<<"$OUT"'
+legacy_cfg; clear_state
+
+# 53. agy safety: a secret file in the change, and the hook checked again before the retry
+# HOME is the test one by now: the git identity is given explicitly; a failed setup stops the test
+GS=(git -C "$W/repo-secret" -c user.name=test -c user.email=test@example.invalid)
+mkdir -p "$W/repo-secret" && "${GS[@]}" init -q && "${GS[@]}" commit -q --allow-empty -m init &&
+  echo "API_KEY=x" > "$W/repo-secret/.env" && "${GS[@]}" add -f .env && "${GS[@]}" commit -q -m secret ||
+  { echo "53: test repository setup failed"; exit 1; }
+setm limit ok ok; clear_state
+OUT=$(cd "$W/repo-secret" && "$B/revo" HEAD 2>&1); RC=$?
+ok "53 a commit with .env: agy not started, Fable covers the Codex limit" '[ $RC -eq 0 ] && ! grep -q "^agy" "$LOG" && grep -q "секретный файл (.env)" <<<"$OUT" && grep -q "ревью сделал claude-fable-5-1" <<<"$(last)"'
+cp "$HOOKS_JSON" "$W/hooks.json.keep"
+setm limit permunhook ok; clear_state; rv
+ok "53 hook gone during the run: no agy retry, Fable covers the Codex limit" '[ $RC -eq 0 ] && [ "$(grep -c "^agy" "$LOG")" -eq 1 ] && grep -q "повтор не запущен" <<<"$OUT" && grep -q "ревью сделал claude-fable-5-1" <<<"$(last)"'
+cp "$W/hooks.json.keep" "$HOOKS_JSON"
+legacy_cfg; clear_state
+
+# 54. the hook is installed (same sha) but its interpreter does not start: since agy 1.5.25 a failing hook lets the
+# call through, so the test call before the run must stop agy
+mkdir -p "$W/badpy" && printf '#!/bin/sh\nexit 1\n' > "$W/badpy/python3" && chmod +x "$W/badpy/python3"
+cp "$HOOKS_JSON" "$W/hooks.json.keep"
+python3 -c 'import json,shlex,sys; print(json.dumps({"agy-review": {"PreToolUse": [{"matcher": ".*", "hooks": [{"type": "command", "command": shlex.quote(sys.argv[2]) + " -I " + shlex.quote(sys.argv[1]), "timeout": 10}]}]}}))' "$ROOT/revolver/hookscripts/agy-review-hook.py" "$W/badpy/python3" > "$HOOKS_JSON"
+setm limit ok ok; clear_state; rv
+ok "54 hook that does not start: agy not started, Fable covers the Codex limit" '[ $RC -eq 0 ] && ! grep -q "^agy" "$LOG" && grep -q "не отказал на пробном вызове" <<<"$OUT" && grep -q "ревью сделал claude-fable-5-1" <<<"$(last)"'
+# a python that starts in 2 s under an entry timeout of 2 s: the test call must fit in half of it
+printf '#!/bin/sh\nsleep 2\nexec python3 "$@"\n' > "$W/badpy/python3"
+python3 -c 'import json,shlex,sys; print(json.dumps({"agy-review": {"PreToolUse": [{"matcher": ".*", "hooks": [{"type": "command", "command": shlex.quote(sys.argv[2]) + " -I " + shlex.quote(sys.argv[1]), "timeout": 2}]}]}}))' "$ROOT/revolver/hookscripts/agy-review-hook.py" "$W/badpy/python3" > "$HOOKS_JSON"
+setm limit ok ok; clear_state; rv
+ok "54 hook slower than half its entry timeout: agy not started" '[ $RC -eq 0 ] && ! grep -q "^agy" "$LOG" && grep -q "не отказал на пробном вызове" <<<"$OUT"'
+cp "$W/hooks.json.keep" "$HOOKS_JSON"
+setm limit ok ok; clear_state; rv
+ok "54 working hook: the test call passes, agy runs" '[ $RC -eq 0 ] && grep -q "^agy" "$LOG" && ! grep -q "не отказал" <<<"$OUT"'
+legacy_cfg; clear_state
+
+# 55. agy runs with its own permission rules and stream-json; a tool call the review hook did not answer (a failed
+# hook lets it through since agy 1.5.25) makes the run no review
+setm limit hooked ok; clear_state; rv
+ok "55 stream-json, every call through the hook: agy's review counts" '[ $RC -eq 0 ] && grep -q "^agy .*--settings {.permissions.: {.allow.: \[.command(git diff)." "$LOG" && grep -q -- "--output-format stream-json" "$LOG" && grep -q "ревью сделал Gemini" <<<"$(last)" && ! grep -q "^claude" "$LOG"'
+setm limit unhooked ok; clear_state; rv
+ok "55 a call past the hook: no review from agy, Fable covers the Codex limit" '[ $RC -eq 0 ] && grep -q "прошли без хука ревью" <<<"$OUT" && grep -q "ревью сделал claude-fable-5-1" <<<"$(last)"'
+setm limit noresult ok; clear_state; rv
+ok "55 events without a SUCCESS result: no review from agy" '[ $RC -eq 0 ] && grep -q "ревью сделал claude-fable-5-1" <<<"$(last)"'
+for m in plain; do
+  setm limit $m ok; clear_state; rv
+  ok "55 $m: no review from agy" '[ $RC -eq 0 ] && grep -q "ревью сделал claude-fable-5-1" <<<"$(last)"'
+done
+for m in cutresult glued errjson cutafter; do
+  setm limit $m ok; clear_state; rv
+  ok "55 $m: no review from agy" '[ $RC -eq 0 ] && grep -q "испорченное событие" <<<"$OUT" && grep -q "ревью сделал claude-fable-5-1" <<<"$(last)"'
+done
+setm limit broken ok; clear_state; rv
+ok "55 a broken tool event: no review from agy" '[ $RC -eq 0 ] && grep -q "испорченное событие" <<<"$OUT" && grep -q "ревью сделал claude-fable-5-1" <<<"$(last)"'
 legacy_cfg; clear_state
 
 echo "total: $PASS ok, $FAIL fail (test directory: $W)"

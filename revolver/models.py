@@ -135,8 +135,17 @@ def mark_reviewed(engine: str, model: str) -> None:
             _write(reviewed_path(), data)
 
 
+def listed(mod, model: str, found: list[dict]) -> bool:
+    """Is a chain's model in the provider's saved list. agy lists a model with its effort suffix grouped away, and a
+    chain may name it with the suffix (gemini-4-neon-high): then that effort must be listed for it too."""
+    if not hasattr(mod, "split_model"):
+        return any(x["id"] == model for x in found)
+    base, eff = mod.split_model(model)
+    return any(x["id"] == base and (eff is None or x["efforts"] is None or eff in x["efforts"]) for x in found)
+
+
 def discoverable() -> list:
-    """Engines that can list their models; agy never (it is not run at all)."""
+    """Engines that can list their models; not agy while its kill switch is on (it is not run at all)."""
     return [m for m in ENGINES.values() if hasattr(m, "discover") and not getattr(m, "BLOCKED", False)]
 
 
@@ -158,14 +167,13 @@ def refresh(force: bool, find_cli, pinned: dict | None = None, now: int | None =
         # gcloud's) is not this chain's list: fetched again. Resolving may run gcloud: this is `revo models`
         resolved = m.project(pin) if takes_project else None
         same_project = not takes_project or (resolved is not None and rec is not None and rec.get("project") == resolved)
-        ids = {x["id"] for x in rec["models"]} if rec else set()
         # for an engine with projects only blocks whose project resolves to the fetched one: another project's
         # catalog differs. One resolution per distinct block project (it may run gcloud)
         projs = {}
         for _, p in (wanted or {}).get(m.NAME, ()):
             if takes_project and p not in projs:
                 projs[p] = resolved if p == pin else m.project(p)
-        lacks = any(x != DEFAULT_MODEL and x not in ids and (not takes_project or projs[p] == resolved)
+        lacks = any(x != DEFAULT_MODEL and not listed(m, x, rec["models"] if rec else []) and (not takes_project or projs[p] == resolved)
                     for x, p in (wanted or {}).get(m.NAME, ()))
         age = now - rec["fetched_at"] if rec else 0
         if not force and rec and same_project and age < STALE and not (lacks and age >= RECHECK):
@@ -231,7 +239,7 @@ def unavailable(mod, blocks, saved: dict | None = None) -> list[str]:
         return []
     if "project" in getattr(mod, "BLOCK_OPTIONS", ()):
         blocks = [(m, p) for m, p in blocks if p and p == rec.get("project")]
-    return list(dict.fromkeys(m for m, _ in blocks if m != DEFAULT_MODEL and m not in ids))
+    return list(dict.fromkeys(m for m, _ in blocks if m != DEFAULT_MODEL and not listed(mod, m, rec["models"])))
 
 
 def efforts_for(engine: str, model: str, saved: dict | None = None) -> list[str]:

@@ -129,10 +129,14 @@ gcloud config set project <project-id>
 revo add vertex gemini-3.8-flash high
 ```
 
-**agy (Google Antigravity) is disabled.** Google's terms do not allow driving agy from third-party tools on
-consumer plans, and accounts have been suspended for it. The `agy` engine and the `agy-review` wrapper never
-start agy: an agy block fails at once (the chain goes on as if Gemini failed), `agy-review` exits 1. The engine
-code stays only so that existing configs still load.
+**agy (Google Antigravity)** runs the unmodified CLI headless (`agy -p … --mode plan`) on your own Antigravity
+plan; Google's terms (section 6) allow that and calls from another harness. revo never touches Antigravity's OAuth
+tokens. agy is an explicit choice (`revo add agy …`): it is off in the defaults, `revo init` does not offer it, and
+an agy block needs the agy review hook (below). A change with a secret file is not given to agy. Each run gets its
+own permission rules (`--settings`: the review commands, secret home directories closed), so your "always allow"
+choices in an interactive agy do not reach a review, and a tool call the hook did not answer (agy lets it through
+when a hook fails) makes the run no review. If the terms change again, `BLOCKED = True` in
+`revolver/engines/agy.py` turns agy off for good: an agy block fails at once, `agy-review` exits 1.
 
 ## Auto mode
 
@@ -189,7 +193,7 @@ revo rounds [N]                              review rounds per commit (default 2
 revo stats [--json] [--days N] [--all]       reviews from the --auto journal: levels, models, failures, 429, time, tokens
 revo missing [ask|note]                      required block without a review: the commit waits / commit with a note
 revo doctor [--json]                         is the chain ready: config, CLIs, reviewer hooks (1 — problems)
-revo hook install [--yes]                    agy review hook (agy is disabled) in ~/.gemini/config/hooks.json (without --yes — preview)
+revo hook install [--yes]                    agy review hook in ~/.gemini/config/hooks.json (without --yes — preview)
 ```
 
 `--hard` asks for an adversarial review (data changes, migrations, money, deletions) where the engine supports
@@ -215,7 +219,7 @@ Language of messages and model prompts: English or Russian. `REVO_LANG=en|ru`, t
 
 ## The chain
 
-The built-in defaults are `codex` → `claude` → `agy` (off: agy is disabled), all with model `default` (no model
+The built-in defaults are `codex` → `claude` → `agy` (off: it needs an Antigravity plan and the review hook), all with model `default` (no model
 flag is passed, the CLI uses its own), effort `high`; any failure hands the review to the next block.
 `revo init` builds the same from the CLIs found in `PATH`.
 
@@ -262,7 +266,7 @@ Fields of `~/.config/revolver/chain.json`:
 
 | Field | Meaning |
 |---|---|
-| `chain` | blocks in order: `id` (letters, digits, `._-`), `engine` (`codex`, `claude`, `gemini`, `vertex`, `agy` — disabled), `model` (`default` or a name of letters, digits, `._-`; for gemini and vertex `default` is `gemini-3.8-flash`), `effort` (codex and claude: low/medium/high/xhigh/max; gemini and vertex: low/medium/high, and xhigh where the model takes it, the thinking level; agy: low/medium/high, appended to the model name), `on`, `role`, `takes_over`, `project` (vertex only: the Google Cloud project to use and bill) |
+| `chain` | blocks in order: `id` (letters, digits, `._-`), `engine` (`codex`, `claude`, `gemini`, `vertex`, `agy`), `model` (`default` or a name of letters, digits, `._-`; for gemini and vertex `default` is `gemini-3.8-flash`), `effort` (codex and claude: low/medium/high/xhigh/max; gemini and vertex: low/medium/high, and xhigh where the model takes it, the thinking level; agy: low/medium/high, appended to the model name), `on`, `role`, `takes_over`, `project` (vertex only: the Google Cloud project to use and bill) |
 | `limit_max_wait_min` | the longest a recorded account limit keeps an engine out, minutes (30) |
 | `review_timeout_min` | the longest one codex or claude review may run, minutes (30, 1–240); then its process group is killed and an `any_fail` fallback takes over |
 | `review_rounds` | review runs per commit for the agent's rules (2); one number for the whole chain, a trusted `.revolver.json` may set its own |
@@ -306,7 +310,7 @@ it itself and could switch off strong reviewers, so it applies only after `revo 
 `~/.config/revolver/trusted.json`, and any edit of the file drops trust; `revo untrust` drops it explicitly. An
 untrusted file is reported in stderr; an applied one also in the last output line.
 
-**agy review hook (agy is disabled, kept for old setups).** Without a hook the agy reviewer can read files outside
+**agy review hook.** Without a hook the agy reviewer can read files outside
 the repository, so an agy block does not run until `~/.gemini/config/hooks.json` has an entry with matcher `.*`
 whose file matches the packaged `revolver/hookscripts/agy-review-hook.py` by sha256; a stale copy does not count
 either. The chain then goes on as if Gemini failed. `revo doctor` checks the hook. `revo hook install` shows what
@@ -320,7 +324,7 @@ hook is passed to each run by revo itself.
   `revolver/state.py`; `revolver/models.py` — model lists fetched by `revo models`; `revolver/auto.py` — levels,
   secrets and the journal of `--auto`; `revolver/stats.py` — `revo stats`; `revolver/githook.py` — the pre-push
   hook; `revolver/rule.py` — `revo rule`; `revolver/engines/` — codex, claude, gemini (API), vertex (Vertex AI)
-  and agy (disabled) adapters; `revolver/hookscripts/` — read-only hooks for agy and claude.
+  and agy adapters; `revolver/hookscripts/` — read-only hooks for agy and claude.
 - `contrib/claude-code/` — wiring into Claude Code: an example CLAUDE.md rule and compatibility wrappers.
 - `tests/` — stub CLIs only, no network: `bash tests/test_revo.sh`, `python3 tests/test_json.py`,
   `python3 tests/test_hook.py`, `python3 tests/test_hook_env.py`, `python3 tests/test_hook_claude.py`,
